@@ -105,7 +105,6 @@ DEFAULT_CONFIG = {
     },
     "storage": {"db_path": "data/jebakan.db", "retention_days": 90,
                 "capture_dir": "data/captures", "max_capture_mb": 10, "max_capture_total_mb": 1024},
-    "analytics": {"enabled": True},
     "fetch": {"enabled": True, "per_source_hour": 20, "per_host_hour": 30, "per_hour": 200},
     "alerts": {
         "min_interval": 300,   # seconds between repeats of the same alert for the same source
@@ -117,6 +116,7 @@ DEFAULT_CONFIG = {
     },
     "siem-server": {"enabled": False, "ip_address": "", "port": 514},
     "deception": {
+        "name_from": "",          # "random" or "operator"
         "seed": "",               # per-deployment; every planted secret is derived from it
         "breadcrumbs": True,
         "persist_minutes": 120,   # how long a source sees its own filesystem changes
@@ -172,7 +172,7 @@ SECTION_SCHEMA = {
         ("max_connections", "int:1:10000", "Connections per service", ""),
         ("max_per_ip", "int:1:1000", "Connections per source, per service", "")],
     "deception": [
-        ("system_info.hostname", "str", "Hostname", ""), ("system_info.os", "str", "Operating system", ""),
+        ("system_info.hostname", "host", "Hostname", "The name attackers see in the shell and on every service. It is not this machine's own name. Leave it blank for a new random one."), ("system_info.os", "str", "Operating system", ""),
         ("system_info.kernel", "str", "Kernel", ""), ("system_info.arch", "str", "Architecture", ""),
         ("system_info.ip", "ip", "Internal address shown", ""),
         ("users", "list", "Extra local users", "One per line."),
@@ -203,7 +203,6 @@ SECTION_SCHEMA = {
         ("per_source_hour", "int:1:1000", "Fetches per source, per hour", ""),
         ("per_host_hour", "int:1:1000", "Fetches per target host, per hour", ""),
         ("per_hour", "int:1:10000", "Fetches in total, per hour", "")],
-    "analytics": [("enabled", "bool", "Anomaly detection", "Trains on recorded events. Applies after a restart.")],
 }
 SECRET_KEYS = {("alerts", "email.password"), ("network", "geo_api_key")}
 SECTION_SCHEMA["network"].append(("geo_api_key", "secret", "ipgeolocation.io API key", "Blank disables lookups."))
@@ -264,6 +263,11 @@ def validate(typ, v, label):
         if v and not re.match(r"https?://[^/\s]+", v):
             raise ValueError(f"{label}: must be an http or https URL")
         return v
+    if kind == "host":
+        v = _line(v, label).strip()
+        if v and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?", v):
+            raise ValueError(f"{label}: use 1 to 63 letters, numbers and hyphens, without a hyphen at either end")
+        return v
     if kind in ("str", "secret"):
         return _line(v, label)
     if not isinstance(v, list) or len(v) > 500:
@@ -297,24 +301,36 @@ def validate(typ, v, label):
 
 
 # --- profiles ---------------------------------------------------------------
+def random_hostname(style="linux"):
+    """A believable server name. Picked per installation, so there is no shared default to recognize."""
+    pick, n = secrets.choice, secrets.randbelow(24) + 1
+    site = pick(("nyc", "dal", "chi", "atl", "den", "sea", "iad", "phx", "lon", "fra"))
+    if style == "windows":                                                   # NetBIOS names stop at 15 characters
+        role = pick(("SQL", "DB", "APP", "FS", "RDS", "ERP", "FIN", "MGMT"))
+        return pick((f"{site.upper()}-{role}{n:02}", f"{role}-PRD-{n:02}", f"SRV-{role}{n:02}", f"{site.upper()}{role}{n:02}"))
+    if style == "iot":
+        return pick(("dvr", "nvr", "ipcam", "gw", "router")) + pick(("", "-")) + secrets.token_hex(2)
+    role = pick(("db", "redis", "search", "cache", "etl", "docker", "logs") if style == "data" else ("web", "app", "portal", "intranet", "api", "crm", "files", "wiki", "cms", "shop"))
+    return pick((f"{role}-{pick(('prod', 'prd', 'live'))}-{n:02}", f"{site}-{role}-{n:02}", f"{site}{role}{n:02}", f"{role}{n:02}", f"{role}-{n:02}-{site}"))
+
+
 PROFILES = {
     "linux-web": {"label": "Linux web server", "about": "SSH, HTTP, FTP and MySQL on Ubuntu.",
         "on": ["ssh", "http", "ftp", "mysql"],
-        "set": {"deception": {"system_info": {"hostname": "web-prod-01", "os": "Ubuntu 22.04.4 LTS", "kernel": "5.15.0-105-generic", "arch": "x86_64"}},
+        "set": {"deception": {"system_info": {"os": "Ubuntu 22.04.4 LTS", "kernel": "5.15.0-105-generic", "arch": "x86_64"}},
                 "services": {"ssh": {"banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.7"}, "http": {"server_name": "Apache/2.4.52 (Ubuntu)"}}}},
     "windows": {"label": "Windows server", "about": "RDP and MSSQL, with IIS headers on HTTP.",
         "on": ["rdp", "mssql", "http"],
-        "set": {"deception": {"system_info": {"hostname": "SQL-PROD-01"}},
-                "services": {"http": {"server_name": "Microsoft-IIS/10.0"}, "rdp": {"server_name": "SQL-PROD-01"}, "mssql": {"server_name": "SQL-PROD-01"}}}},
+        "names": "windows", "set": {"services": {"http": {"server_name": "Microsoft-IIS/10.0"}}}},
     "data-tier": {"label": "Exposed data tier", "about": "MySQL, Redis, Elasticsearch and an open Docker API.",
         "on": ["ssh", "mysql", "redis", "elasticsearch", "docker"],
-        "set": {"deception": {"system_info": {"hostname": "data-prod-02", "os": "Ubuntu 20.04.6 LTS", "kernel": "5.4.0-182-generic", "arch": "x86_64"}},
+        "names": "data", "set": {"deception": {"system_info": {"os": "Ubuntu 20.04.6 LTS", "kernel": "5.4.0-182-generic", "arch": "x86_64"}},
                 "services": {"ssh": {"banner": "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.11"}, "redis": {"require_auth": False}}}},
     "iot": {"label": "IoT device", "about": "Telnet, HTTP and VNC on a small ARM box. Aimed at botnet loaders.",
         "on": ["telnet", "http", "vnc"],
-        "set": {"deception": {"system_info": {"hostname": "dvr", "os": "Linux (BusyBox v1.19.4)", "kernel": "3.10.14", "arch": "armv7l"}},
-                "services": {"telnet": {"banner": "dvr login service", "auth_mode": "after_n", "auth_accept_after": 2},
-                             "http": {"server_name": "GoAhead-Webs"}, "vnc": {"desktop_name": "dvr"}}}},
+        "names": "iot", "set": {"deception": {"system_info": {"os": "Linux (BusyBox v1.19.4)", "kernel": "3.10.14", "arch": "armv7l"}},
+                "services": {"telnet": {"auth_mode": "after_n", "auth_accept_after": 2},
+                             "http": {"server_name": "GoAhead-Webs"}}}},
 }
 
 
@@ -370,8 +386,28 @@ class Config:
         if not self.data["deception"]["seed"]:
             self.data["deception"]["seed"] = secrets.token_hex(16)
             existed = False
+        if not self.data["deception"]["name_from"]:                          # a new install, or one from before names were random
+            d, svc = self.data["deception"], self.data["services"]
+            known = d["system_info"]["hostname"] in ("web-prod-01", "SQL-PROD-01", "data-prod-02", "dvr")
+            d["name_from"] = "random" if known else "operator"
+            for n, old in (("rdp", "WIN-SRV2019"), ("mssql", "SQL-PROD-01")):
+                if svc[n]["server_name"] == old and d["system_info"]["hostname"] != old:
+                    svc[n]["server_name"] = random_hostname("windows")
+            if known:
+                self._rename(self.data, random_hostname())
+            existed = False
         if not existed:
             self.save()
+
+    @staticmethod
+    def _rename(c, name):
+        """Change the fake host's name everywhere it is shown."""
+        si, svc = c["deception"]["system_info"], c["services"]
+        was, si["hostname"] = si["hostname"], name
+        for service, key in (("vnc", "desktop_name"), ("telnet", "banner"), ("rdp", "server_name"), ("mssql", "server_name")):
+            v = svc[service][key]
+            if v == was or v.startswith((was + ":", was + " ")):
+                svc[service][key] = name + v[len(was):]
 
     @staticmethod
     def _migrate(c):
@@ -382,7 +418,7 @@ class Config:
         if c.get("siem-server") and "enabled" not in c["siem-server"]:
             c["siem-server"]["enabled"] = True
         c.pop("global_interaction_level", None)
-        c.get("analytics", {}).pop("database", None)
+        c.pop("analytics", None)
         for k in ("allow", "username", "password_hash"):  # replaced by the access token
             c.get("web", {}).pop(k, None)
 
@@ -401,6 +437,15 @@ class Config:
             with os.fdopen(fd, "w") as f:
                 json.dump(self.data, f, indent=4)
             os.replace(tmp, self.path)
+
+    def _named(self, new):
+        """After an edit: carry a new name to every service, or pick one if it was left blank."""
+        si = new["deception"]["system_info"]
+        was, now = self.data["deception"]["system_info"]["hostname"], si["hostname"]
+        if was != now:
+            si["hostname"] = was
+            new["deception"]["name_from"] = "operator" if now else "random"
+            self._rename(new, now or random_hostname("iot" if "BusyBox" in si["os"] else "windows" if was == new["services"]["rdp"]["server_name"] else "linux"))
 
     def _commit(self, new):
         """Swap in a new config and persist it. Restores the old one if the write fails."""
@@ -432,6 +477,7 @@ class Config:
         with self.lock:
             new = copy.deepcopy(self.data)
             self._apply(new[name], SECTION_SCHEMA[name], changes)
+            self._named(new)
             self._commit(new)
 
     def apply_document(self, doc):
@@ -447,6 +493,7 @@ class Config:
                         raise ValueError(f"Unknown or malformed {part} entry: {str(name)[:60]}")
                     self._apply(new["services"][name] if part == "services" else new[name], schema[name], changes)
             self._check(new)
+            self._named(new)
             self._commit(new)
 
     @staticmethod
@@ -466,6 +513,13 @@ class Config:
         with self.lock:
             new = copy.deepcopy(self.data)
             merge(new, p["set"])
+            style, si, svc = p.get("names", "linux"), new["deception"]["system_info"], new["services"]
+            if new["deception"]["name_from"] != "operator":                  # a name the operator chose stays
+                self._rename(new, random_hostname(style))
+            if style == "windows":
+                svc["rdp"]["server_name"] = svc["mssql"]["server_name"] = si["hostname"]
+            if style == "iot":
+                svc["telnet"]["banner"], svc["vnc"]["desktop_name"] = si["hostname"] + " login service", si["hostname"]
             for n, s in new["services"].items():
                 s["enabled"] = n in p["on"]
             self._commit(new)
@@ -474,6 +528,7 @@ class Config:
         """Config for the console, with secrets replaced by a set/unset flag."""
         c = self.snapshot()
         c["deception"].pop("seed", None)
+        c["deception"].pop("name_from", None)
         for sec, key in SECRET_KEYS:
             _set(c[sec], key, {"set": bool(_get(c[sec], key))})
         return c

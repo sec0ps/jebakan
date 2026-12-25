@@ -401,7 +401,7 @@ class Central:
         events, size = [], 0
         for r in rows:
             e = {"seq": r["id"], "time": datetime.fromtimestamp(r["ts"], timezone.utc).isoformat(), "service": r["service"], "kind": r["kind"], "event": r["command"], "source_ip": r["ip"],
-                 "source_port": r["port"], "session": r["session"], "risk": r["risk"], "anomaly": bool(r["anomaly"]), "data": json.loads(r["data"])}
+                 "source_port": r["port"], "session": r["session"], "risk": r["risk"], "data": json.loads(r["data"])}
             size += len(r["data"]) + len(r["command"]) + 300
             if events and size > BATCH_BYTES:
                 break

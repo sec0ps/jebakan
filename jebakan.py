@@ -85,9 +85,10 @@ def ensure_runtime(venv):
             p = os.path.dirname(p)
         if os.stat(p).st_uid != 0:
             fatal(f"running as root, but {p} belongs to another user. Run without sudo, or set VA_PT_VENV to a root-owned folder")
-    reqs = [os.path.join(BASE, f) for f in ("requirements.txt", "requirements-ml.txt")]
+    reqs = os.path.join(BASE, "requirements.txt")
     try:
-        want = [sys.version.replace("\n", " "), hashlib.sha256(b"".join(open(r, "rb").read() for r in reqs)).hexdigest()]
+        with open(reqs, "rb") as f:
+            want = [sys.version.replace("\n", " "), hashlib.sha256(f.read()).hexdigest()]
     except OSError as e:
         fatal(e)
     py, stamp = os.path.join(venv, "bin", "python"), os.path.join(venv, ".va-pt-requirements.sha256")
@@ -98,18 +99,15 @@ def ensure_runtime(venv):
         have = []
     if have != want:
         print(f"runtime: preparing {venv} (first run or changed requirements)", file=sys.stderr)
-        if have[:1] != want[:1]:                 # missing, interrupted, or built by another Python
-            os.makedirs(os.path.dirname(venv), exist_ok=True)
-            r = subprocess.run([sys.executable, "-m", "venv", "--clear", venv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if r.returncode:
-                shutil.rmtree(venv, ignore_errors=True)
-                hint = "\nOn Ubuntu or Debian: sudo apt install python3-venv" if "ensurepip" in r.stdout else ""
-                fatal(f"could not create the virtual environment:\n{r.stdout.strip()}{hint}")
-        pip = [py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r"]
-        if subprocess.run(pip + [reqs[0]]).returncode:
+        # rebuilt from empty, so packages that are no longer needed go too
+        os.makedirs(os.path.dirname(venv), exist_ok=True)
+        r = subprocess.run([sys.executable, "-m", "venv", "--clear", venv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode:
+            shutil.rmtree(venv, ignore_errors=True)
+            hint = "\nOn Ubuntu or Debian: sudo apt install python3-venv" if "ensurepip" in r.stdout else ""
+            fatal(f"could not create the virtual environment:\n{r.stdout.strip()}{hint}")
+        if subprocess.run([py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", reqs]).returncode:
             fatal("could not install the required packages (see pip's output above)")
-        if subprocess.run(pip + [reqs[1]]).returncode:
-            print("runtime: scikit-learn did not install; continuing without anomaly detection", file=sys.stderr)
         with open(stamp, "w") as f:
             f.write("\n".join(want) + "\n")
     os.execv(py, [py, os.path.join(BASE, "jebakan.py")] + sys.argv[1:])
@@ -269,7 +267,7 @@ def set_values(cfg, args):
             elif parts[0] in SECTION_SCHEMA and len(parts) > 1:
                 sub = ".".join(parts[1:])
                 typ = {k: t for k, t, _, _ in SECTION_SCHEMA[parts[0]]}.get(sub, "")
-                cfg.update_section(parts[0], {sub: raw if typ in ("str", "secret", "ip", "ipopt", "url") else val})
+                cfg.update_section(parts[0], {sub: raw if typ in ("str", "host", "secret", "ip", "ipopt", "url") else val})
             else:
                 fatal(f"unknown setting: {key}")
         except ValueError as e:

@@ -1,2 +1,0 @@
-# Optional: anomaly detection
-scikit-learn>=1.3

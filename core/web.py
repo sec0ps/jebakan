@@ -338,7 +338,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = self.server
         c, live = s.cfg.snapshot(), s.mgr.live()
         return {"version": s.version, "hostname": c["deception"]["system_info"]["hostname"], "started": s.hub.started, "dropped": s.hub.dropped, "queued": s.hub.q.qsize(),
-                "delivery": s.hub.delivery_error, "model": s.hub.model is not None, "central": s.central.status(), "analytics": c["analytics"]["enabled"],
+                "delivery": s.hub.delivery_error, "central": s.central.status(),
                 "services": [{"name": n, "port": v["port"], "enabled": v["enabled"], "level": v["interaction_level"], "running": n in live, "live": len(live.get(n, [])), "error": s.mgr.errors.get(n)} for n, v in c["services"].items()]}
 
     def get_overview(self, p, b):

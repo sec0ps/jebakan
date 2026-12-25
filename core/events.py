@@ -31,7 +31,7 @@
 """
 Event hub. Services hand events to log_attack(); one writer thread stores them in SQLite
 (what the console reads) and in logs/honeypot_attacks.json (same line format as 1.0.x).
-Alerts, SIEM forwarding, geolocation and anomaly scoring run off the same stream, on
+Alerts, SIEM forwarding, geolocation and risk scoring run off the same stream, on
 their own threads, so nothing an attacker does waits on the network.
 """
 
@@ -61,7 +61,7 @@ log = logging.getLogger("honeypot.events")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, service TEXT, ip TEXT, port INT,
-  session TEXT, kind TEXT, command TEXT, risk REAL, anomaly INT, data TEXT);
+  session TEXT, kind TEXT, command TEXT, risk REAL, data TEXT);
 CREATE INDEX IF NOT EXISTS ev_ts ON events(ts); CREATE INDEX IF NOT EXISTS ev_ip ON events(ip);
 CREATE INDEX IF NOT EXISTS ev_session ON events(session); CREATE INDEX IF NOT EXISTS ev_kind ON events(kind, ts);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, service TEXT, ip TEXT, port INT, start REAL, end REAL,
@@ -93,24 +93,16 @@ class SafeFormatter(logging.Formatter):
 
 
 class Profile:
-    """Rolling behaviour of one source, used for risk and anomaly scoring."""
-    __slots__ = ("first", "count", "services", "commands", "auths", "indicators")
+    """What one source has done so far, used for risk scoring."""
+    __slots__ = ("services",)
 
-    def __init__(self, ts):
-        self.first, self.count, self.services, self.commands = ts, 0, set(), set()
-        self.auths = self.indicators = 0
+    def __init__(self):
+        self.services = set()
 
     def feed(self, ev):
-        self.count += 1
+        """Number of attack indicators in this event."""
         self.services.add(ev["service"])
-        if len(self.commands) < 500:
-            self.commands.add(hash(ev["command"]))
-        hits = sum(i in ev["text"] for i in INDICATORS)
-        self.indicators += hits
-        self.auths += ev["kind"] == "auth"
-        age = max(ev["ts"] - self.first, 1.0)
-        return hits, [self.count, age, self.count / max(age / 3600, 1 / 60), len(self.services), len(self.commands),
-                      self.auths, self.indicators, hits, KIND_RISK.get(ev["kind"], 0)]
+        return sum(i in ev["text"] for i in INDICATORS)
 
 
 class EventHub:
@@ -135,7 +127,6 @@ class EventHub:
         self.started = time.time()
         self.running = True
         self.profiles = collections.OrderedDict()
-        self.model = None
         self.geo_q, self.geo_cache, self.geo_pause = queue.Queue(1000), {}, 0
         self.alert_q, self.alert_last, self.hits = queue.Queue(1000), {}, {}
         self.capture_lock = threading.Lock()
@@ -152,8 +143,6 @@ class EventHub:
         self.writer = threading.Thread(target=self._writer, daemon=True)
         self.writer.start()
         loops = [self._geo_loop, self._alert_loop, self._siem_loop, self._prune_loop]
-        if c["analytics"]["enabled"]:
-            loops.append(self._ml_loop)
         for fn in loops:
             threading.Thread(target=fn, daemon=True).start()
 
@@ -250,10 +239,10 @@ class EventHub:
             self._store_event(db, v)
 
     def _store_event(self, db, ev):
-        ev["risk"], ev["anomaly"] = (0.0, 0) if ev["kind"] in QUIET else self._score(ev)
-        db.execute("INSERT INTO events(ts,service,ip,port,session,kind,command,risk,anomaly,data) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ev["risk"] = 0.0 if ev["kind"] in QUIET else self._score(ev)
+        db.execute("INSERT INTO events(ts,service,ip,port,session,kind,command,risk,data) VALUES(?,?,?,?,?,?,?,?,?)",
                    (ev["ts"], ev["service"], ev["ip"], ev["port"], ev["session"], ev["kind"], ev["command"], ev["risk"],
-                    ev["anomaly"], json.dumps(ev["data"], default=str)))
+                    json.dumps(ev["data"], default=str)))
         if ev["kind"] == "output":
             return
         if ev["session"]:
@@ -271,7 +260,7 @@ class EventHub:
     def _line(self, ev):
         d = {"timestamp": datetime.datetime.fromtimestamp(ev["ts"]).isoformat(), "service": ev["service"],
              "attacker_ip": ev["ip"], "attacker_port": ev["port"], "command": ev["command"], "event": ev["kind"],
-             "session_id": ev["session"], "risk_score": ev["risk"], "is_anomaly": ev["anomaly"]}
+             "session_id": ev["session"], "risk_score": ev["risk"]}
         if self.geo_cache.get(ev["ip"]):
             d["geolocation"] = self.geo_cache[ev["ip"]]
         if ev["data"]:
@@ -280,42 +269,13 @@ class EventHub:
 
     # --- scoring ------------------------------------------------------------
     def _score(self, ev):
-        p = self.profiles.pop(ev["ip"], None) or Profile(ev["ts"])
+        p = self.profiles.pop(ev["ip"], None) or Profile()
         self.profiles[ev["ip"]] = p
         if len(self.profiles) > 20000:
             self.profiles.popitem(last=False)
-        hits, vec = p.feed(ev)
+        hits = p.feed(ev)
         risk = KIND_RISK.get(ev["kind"], 0) + min(0.4, hits * 0.15) + (0.2 if len(p.services) > 3 else 0.1 if len(p.services) > 1 else 0)
-        anomaly = 0
-        if self.model is not None:
-            try:
-                anomaly = int(self.model.predict([vec])[0] < 0)
-            except Exception:
-                log.exception("anomaly model failed, disabling it")
-                self.model = None
-        return round(min(1.0, risk + 0.1 * anomaly), 2), anomaly
-
-    def _ml_loop(self):
-        """Retrain hourly on recorded events, replayed through fresh profiles so live ones are untouched."""
-        try:
-            from sklearn.ensemble import IsolationForest
-        except Exception as e:
-            log.warning("scikit-learn unavailable (%s); anomaly detection is off, rule-based risk still applies", e)
-            return
-        while self.running:
-            try:
-                with self.db() as db:
-                    rows = db.execute("SELECT ts,service,ip,kind,command,data FROM events WHERE kind NOT IN ('system','output') ORDER BY id DESC LIMIT 20000").fetchall()
-                if len(rows) >= 200:
-                    prof, X = {}, []
-                    for r in reversed(rows):
-                        ev = dict(r, text=(r["command"] + " " + r["data"][:8192]).lower())
-                        X.append(prof.setdefault(r["ip"], Profile(r["ts"])).feed(ev)[1])
-                    self.model = IsolationForest(n_estimators=50, contamination=0.05, random_state=42).fit(X)
-                    log.info("Anomaly model trained on %d events", len(X))
-            except Exception:
-                log.exception("model training failed")
-            self.stopped.wait(3600)
+        return round(min(1.0, risk), 2)
 
     # --- alerts -------------------------------------------------------------
     def _check_alerts(self, db, ev):

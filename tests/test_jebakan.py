@@ -35,6 +35,7 @@ Standalone tests. Run with the virtual environment's Python:
 """
 
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -49,7 +50,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tests")]
 
 from core import central, vfs                                          # noqa: E402
-from core.config import DEFAULT_CONFIG, Config, bind_address           # noqa: E402
+from core.config import DEFAULT_CONFIG, Config, bind_address, random_hostname, validate  # noqa: E402
 from core.events import EventHub                                       # noqa: E402
 from core.fetch import Refused, next_stage, public_ip                  # noqa: E402
 from core.manager import Manager                                       # noqa: E402
@@ -152,6 +153,68 @@ class Settings(unittest.TestCase):
             bind_address("nope0")
 
 
+class HoneypotName(unittest.TestCase):
+    OLD = ("web-prod-01", "SQL-PROD-01", "WIN-SRV2019", "data-prod-02")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, sub="a"):
+        return Config(os.path.join(self.tmp.name, sub, "honeypot.json"), self.tmp.name)
+
+    @staticmethod
+    def name(cfg):
+        return cfg.data["deception"]["system_info"]["hostname"]
+
+    def test_random_once_per_install(self):
+        cfg = self.load()
+        self.assertEqual(self.name(self.load()), self.name(cfg))
+        self.assertGreater(len({self.name(self.load(f"i{i}")) for i in range(30)}), 20)
+        with open(cfg.path) as f:
+            text = f.read()
+        for old in self.OLD:
+            self.assertNotIn(old, text)
+
+    def test_generated_names_are_valid(self):
+        for style in ("linux", "windows", "data", "iot"):
+            for _ in range(300):
+                n = random_hostname(style)
+                self.assertEqual(validate("host", n, "x"), n)
+                self.assertLessEqual(len(n), 15 if style == "windows" else 63)
+
+    def test_operator_name(self):
+        cfg = self.load()
+        cfg.update_section("deception", {"system_info.hostname": "fin-app-02"})
+        self.assertEqual((self.name(cfg), cfg.data["services"]["vnc"]["desktop_name"]), ("fin-app-02", "fin-app-02:0 (root)"))
+        for bad in ("a b", "-x", "x-", "a" * 64, "a.b", "a;id"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                cfg.update_section("deception", {"system_info.hostname": bad})
+        cfg.apply_profile("windows")                       # kept, and used for the Windows services
+        self.assertEqual((self.name(cfg), cfg.data["services"]["rdp"]["server_name"]), ("fin-app-02",) * 2)
+        self.assertEqual(self.name(self.load()), "fin-app-02")
+        cfg.update_section("deception", {"system_info.hostname": ""})
+        self.assertNotIn(self.name(cfg), ("", "fin-app-02"))
+        self.assertEqual(self.name(cfg), cfg.data["services"]["rdp"]["server_name"])
+
+    def test_profile_picks_a_name(self):
+        cfg = self.load()
+        for p in ("windows", "iot", "data-tier", "linux-web"):
+            was = self.name(cfg)
+            cfg.apply_profile(p)
+            self.assertNotEqual(self.name(cfg), was)
+            self.assertNotIn(was, str(cfg.data))
+
+    def test_older_config(self):
+        for saved, kept in (("web-prod-01", False), ("my-server", True)):
+            path = self.load(saved).path
+            with open(path, "w") as f:
+                json.dump({"deception": {"system_info": {"hostname": saved}}}, f)
+            self.assertEqual(self.name(self.load(saved)) == saved, kept)
+
+
 class ConsoleAccess(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -231,7 +294,6 @@ class CentralServer(unittest.TestCase):
         base = os.path.join(self.tmp.name, name)
         cfg = Config(os.path.join(base, "config", "honeypot.json"), base)
         cfg.data["network"]["bind_ip"] = "127.0.0.1"
-        cfg.data["analytics"]["enabled"] = False
         for i, s in enumerate(cfg.data["services"].values()):
             s["enabled"], s["port"] = False, 21000 + os.getpid() % 2000 * 20 + len(self.pots) * 15 + i
         hub = EventHub(cfg)

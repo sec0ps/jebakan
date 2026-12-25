@@ -47,7 +47,7 @@ The honeypot accepts an interval from 5 to 3600 seconds.
 `POST /v1/honeypot/events` carries up to 500 events or about 2 MB, gzip compressed.
 
 ```json
-{"stream": "", "events": [{"seq": 1201, "time": "", "service": "ssh", "kind": "command", "event": "uname -a", "source_ip": "", "source_port": 0, "session": "", "risk": 0.2, "anomaly": false, "data": {}}]}
+{"stream": "", "events": [{"seq": 1201, "time": "", "service": "ssh", "kind": "command", "event": "uname -a", "source_ip": "", "source_port": 0, "session": "", "risk": 0.2, "data": {}}]}
 ```
 
 The server replies with `{"ack_seq": 1201}` once the events are stored. The honeypot sends again from the last acknowledged event after an outage, so the server discards duplicates on honeypot, `stream` and `seq`. `stream` changes when the honeypot's database is replaced and the sequence starts over. Events from before the enrollment are never sent. A 4xx reply other than 403, 426 and 429 makes the honeypot skip the batch, which stays in its local database.

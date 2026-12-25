@@ -207,7 +207,7 @@ async function session(id, ok) {
 async function events(p, q, ok) {
   const f = {service: q.get("service"), kind: q.get("kind"), ip: q.get("ip"), q: q.get("q")}, set = (k, v) => go("events", {...f, [k]: v});
   const qs = x => new URLSearchParams([...Object.entries({...f, ...x})].filter(y => y[1]));
-  const tr = e => row(e.session ? "#/sessions/" + e.session : "#/events", h("td", {class: "t"}, when(e.ts)), h("td", null, kind(e.kind)), h("td", null, NAMES[e.service] || e.service), h("td", null, e.ip === "system" ? "" : src(e)), h("td", null, h("span", {class: "m"}, line(e)[1].slice(0, 400)), e.anomaly ? h("div", {class: "hot"}, "Unusual for this honeypot") : null), h("td", {class: "num"}, e.risk.toFixed(2)));
+  const tr = e => row(e.session ? "#/sessions/" + e.session : "#/events", h("td", {class: "t"}, when(e.ts)), h("td", null, kind(e.kind)), h("td", null, NAMES[e.service] || e.service), h("td", null, e.ip === "system" ? "" : src(e)), h("td", null, h("span", {class: "m"}, line(e)[1].slice(0, 400))), h("td", {class: "num"}, e.risk.toFixed(2)));
   let d = (await api("events?" + qs())).events; if (!ok()) return;
   const t = table(["Time", "Type", "Service", "Source", "Detail", "#Risk"], d.map(tr), "No events match.");
   let first = d.length ? d[0].id : 0, last = d.length ? d.at(-1).id : 0;
@@ -286,13 +286,13 @@ async function deception(p, q, ok) {
   const c = await api("config"); if (!ok()) return;
   const report = r => { const e = Object.entries(r.errors || {}); if (e.length) throw new Error("Saved, but not everything started. " + e.map(([k, v]) => NAMES[k] + ": " + v).join(" ")); };
   frame("deception", h("div", {class: "top"}, h("h1", null, "Deception")),
-    h("section", null, h("h2", null, "Profiles"), h("p", {class: "dim"}, "A profile sets the host identity and banners and chooses which services run. Your credentials, ports and files stay as they are."),
+    h("section", null, h("h2", null, "Profiles"), h("p", {class: "dim"}, "A profile sets the host identity and banners and chooses which services run. Your credentials, ports and files stay as they are, and so does a name you set yourself."),
       c.profiles.map(x => h("div", {class: "prof"}, h("div", null, h("b", null, x.label), h("br"), x.about), h("button", {onclick: act(async () => { if (!confirm("Apply the " + x.label + " profile? Every open connection will drop.")) return; report(await api("profile/" + x.id, "POST")); toast("Profile applied"); route(); })}, "Apply")))),
     h("section", null, h("h2", null, "Host identity and files"), form(c.sections.deception, c.config.deception, async v => report(await api("section/deception", "PUT", v)), "Saving restarts running services and resets every source's filesystem.")));
 }
 async function settings(p, q, ok) {
   const c = await api("config"); if (!ok()) return;
-  const T = [["network", "Network"], ["alerts", "Alerts"], ["siem-server", "SIEM forwarding"], ["fetch", "Payload fetching"], ["storage", "Storage"], ["analytics", "Analytics"], ["central", "Central server"], ["console", "Console"]], s = T.some(t => t[0] === p[0]) ? p[0] : "network", w = c.config.web;
+  const T = [["name", "Honeypot name"], ["network", "Network"], ["alerts", "Alerts"], ["siem-server", "SIEM forwarding"], ["fetch", "Payload fetching"], ["storage", "Storage"], ["central", "Central server"], ["console", "Console"]], s = T.some(t => t[0] === p[0]) ? p[0] : "name", w = c.config.web;
   const kind = c.sign_in === "password" ? "password" : "access token", fresh = h("div", {role: "status"});
   const field = (label, ac) => { const el = h("input", {type: "password", "aria-label": label, autocomplete: ac}); return [el, h("div", {class: "f"}, h("span", {class: "lab"}, label), el)]; };
   const [cur, curRow] = field("Current " + kind, "current-password"), [n1, n1Row] = field("New password", "new-password"), [n2, n2Row] = field("New password again", "new-password");
@@ -317,7 +317,10 @@ async function settings(p, q, ok) {
       h("div", {class: "f"}, h("label", {for: "tok"}, "Enrollment token"), h("div", null, tok, h("div", {class: "help"}, "Works once. Only events from now on are sent."))), h("div", {class: "bar"}, h("button", {class: "pri"}, "Connect")));
   const test = ch => h("button", {type: "button", onclick: act(() => api("testalert", "POST", {channel: ch}), "Test alert sent")}, "Test " + ch);
   frame("settings", h("div", {class: "top"}, h("h1", null, "Settings")), h("div", {class: "split"}, h("div", {class: "side"}, T.map(([k, l]) => h("a", {href: "#/settings/" + k, "aria-current": k === s ? "true" : null}, l))),
-    s === "central" ? central() : s === "console" ? h("div", null, h("div", {class: "form"}, h("p", null, kind === "password" ? "You sign in with a password." : "You sign in with the link Jebakan prints when it starts. Each restart makes a new one. Set a password if you want a sign-in that stays the same."), kind === "password" ? curRow : null, n1Row, n2Row,
+    s === "name" ? form(c.sections.deception.filter(x => x[0] === "system_info.hostname"), c.config.deception, async v => {
+      const e = Object.entries((await api("section/deception", "PUT", v)).errors || {}); dirty = false; frame.host = (await api("state")).hostname; route();
+      if (e.length) throw new Error("Saved, but not everything started. " + e.map(([k, x]) => NAMES[k] + ": " + x).join(" "));
+    }, "Saving restarts running services and resets every source's filesystem.") : s === "central" ? central() : s === "console" ? h("div", null, h("div", {class: "form"}, h("p", null, kind === "password" ? "You sign in with a password." : "You sign in with the link Jebakan prints when it starts. Each restart makes a new one. Set a password if you want a sign-in that stays the same."), kind === "password" ? curRow : null, n1Row, n2Row,
         h("div", {class: "bar"}, h("button", {class: "pri", onclick: usePassword}, kind === "password" ? "Change password" : "Use a password"), h("button", {onclick: useToken}, kind === "password" ? "Use a sign-in link instead" : "New sign-in link")), fresh),
       h("p", null, "Version ", h("code", null, c.version), "."), h("p", null, "This console listens on ", h("code", null, w.bind_ip + ":" + w.port), "."), h("p", {class: "dim"}, "Change that from the command line with ", h("code", null, "--web-bind"), " and ", h("code", null, "--web-port"), "."))
       : form(c.sections[s], c.config[s], v => api("section/" + s, "PUT", v).then(() => { }), s === "network" ? "Saving restarts running services." : s === "alerts" ? "Save before testing." : "", s === "alerts" ? [test("webhook"), test("email")] : null)));

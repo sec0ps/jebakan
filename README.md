@@ -12,7 +12,7 @@
 - **Planted Credentials** - Fake database, administrator and API (application programming interface) credentials are unique to each honeypot. An alert is raised when one is used
 - **Payload Capture** - Uploaded and dropped files are stored by SHA-256 and never executed. Files the attacker tries to download are fetched for analysis
 - **Web Console** - Start, stop and configure each service, change the fake host, review sessions and manage alerts
-- **ML Enhancements** - Machine learning flags events that do not match the normal traffic on your honeypot, on top of a rule-based risk score
+- **Risk Scoring** - Every event gets a score based on what the attacker did, the tools and commands seen and how many services the same address has touched
 - **Alerting and Forwarding** - Alerts by email and webhook, and events to a SIEM (security information and event management) system as JSON over TCP
 
 ## Installation
@@ -100,6 +100,16 @@ Ports below 1024 need root, so SSH, Telnet, FTP and HTTP use higher ports by def
 
 ```
 sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-ports 2222
+```
+
+## Honeypot Name
+
+Attackers see the honeypot as a server with an ordinary name such as `dal-portal-07`. Jebakan picks a random name when it is installed and keeps it, so a returning attacker finds the same server. The name appears in the shell prompt and on the services, and the console shows it at the top of the page. It has nothing to do with the real name of your machine.
+
+To use a name that fits your network, set it under Settings and then Honeypot name, or from the command line. Leave it blank to get a new random name.
+
+```
+python3 jebakan.py --set deception.system_info.hostname=fin-app-02
 ```
 
 ## Payload Fetching
