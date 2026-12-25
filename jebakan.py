@@ -133,7 +133,7 @@ def parse_args():
     p.add_argument("--enroll", metavar="TOKEN", help="connect this honeypot to a central server (- reads the token from standard input)")
     p.add_argument("--unenroll", action="store_true", help="disconnect from the central server")
     p.add_argument("--no-web", action="store_true", help="run without the web console")
-    p.add_argument("--new-token", action="store_true", help="create a new console access token. It replaces the old token, or the password if one was set")
+    p.add_argument("--new-token", action="store_true", help="make a new console sign-in link now. It also cancels a console password")
     p.add_argument("--update", action="store_true", help="update from GitHub (fast-forward only, refuses if there are local changes)")
     p.add_argument("--version", action="store_true", help="print the version (the Git commit) and exit")
     p.add_argument("--setup-only", action="store_true", help="build the virtual environment and configuration, then exit")
@@ -304,7 +304,7 @@ def main():
     from core.events import EventHub, SafeFormatter
     from core.manager import Manager
     from core.central import Central, CentralError, Identity, enroll
-    from core.web import Access, Console
+    from core.web import Access, Console, console_url
 
     os.umask(0o077)
     cfg = Config(os.path.abspath(args.config), BASE)
@@ -326,13 +326,23 @@ def main():
             time.sleep(0.1)
         fatal(f"PID {pid} is still shutting down")
     access = Access(cfg)
-    if args.new_token or not access.current():
-        os.makedirs(conf_dir, exist_ok=True)
-        print(f"\nConsole access token: {access.new_token()}\nThis is shown once. Run --new-token to replace it.\n")
-        if args.new_token:
-            return None
+    if args.new_token and not pid:
+        access.new_token()                                            # cancels a password
+        return print("Sign-in uses a link again. Start Jebakan to get it.")
     set_values(cfg, args)
     c = cfg.snapshot()
+
+    def sign_in_link():
+        """A fresh token on every start, unless the operator chose a password."""
+        try:
+            url = console_url(c["web"])
+        except ValueError as e:                                       # the interface is missing or has no address yet
+            return f"\nWeb console: {e}\n"
+        return f"\nWeb console: {url}\nSign in with your password.\n" if access.method() == "password" else f"\nWeb console: {url}#token={access.new_token()}\n"
+
+    if args.new_token and pid:
+        access.new_token()                                            # a running instance uses it at once
+        return print(sign_in_link())
     for d in (conf_dir, cfg.resolve(c["logging"]["dir"]), os.path.dirname(cfg.resolve(c["storage"]["db_path"]))):
         os.makedirs(d, exist_ok=True)
         if d.startswith(BASE + os.sep) and not os.path.exists(os.path.join(d, ".gitignore")):
@@ -365,6 +375,8 @@ def main():
     log_dir = cfg.resolve(c["logging"]["dir"])
     if args.daemon:
         print(f"Starting in the background. Log: {os.path.join(log_dir, 'jebakan.log')}")
+        if not args.no_web:
+            print(sign_in_link())
         daemonize(os.path.join(log_dir, "daemon.out"))
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if args.verbose else c["logging"]["level"])
@@ -403,6 +415,8 @@ def main():
             log.error("Nothing started")
             raise SystemExit(1)
         log.info("Jebakan %s: %d of %d services running. Ctrl+C to stop.", version(), len(mgr.active), len(names))
+        if console and not args.daemon:                               # printed, not logged: the log file must not hold a working token
+            print(sign_in_link(), flush=True)
         threading.Thread(target=notify_update, args=(log,), daemon=True).start()
         done.wait()
         log.info("Shutting down")

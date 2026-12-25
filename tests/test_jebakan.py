@@ -187,7 +187,7 @@ class ConsoleAccess(unittest.TestCase):
 
         # replaced in the console: that browser stays, the others go
         b, _ = self.sign_in(self.token)
-        new = a.post(self.url + "access/token", json={"secret": self.token}).json()["token"]
+        new = a.post(self.url + "access/token", json={}).json()["token"]
         self.assertEqual((a.get(self.url + "config").status_code, b.get(self.url + "config").status_code), (200, 401))
         self.assertEqual((self.sign_in(self.token)[1], self.sign_in(new)[1]), (401, 200))
 
@@ -200,9 +200,10 @@ class ConsoleAccess(unittest.TestCase):
         a, _ = self.sign_in(self.token)
         change = lambda kind, **b: a.post(self.url + "access/" + kind, json=b)
         self.assertEqual(method(), {"method": "token"})
-        self.assertEqual(change("password", secret="wrong", new="a long password").status_code, 403)
-        self.assertEqual(change("password", secret=self.token, new="short").status_code, 400)
-        self.assertEqual(change("password", secret=self.token, new="a long password").status_code, 200)
+        self.assertEqual(change("password", new="short").status_code, 400)
+        self.assertEqual(change("password", new="a long password").status_code, 200)
+        self.assertEqual(change("password", secret="wrong", new="another password").status_code, 403)
+        self.assertEqual(change("token").status_code, 403)
         self.assertEqual(method(), {"method": "password"})
         self.assertEqual((self.sign_in(self.token)[1], self.sign_in("a long password")[1]), (401, 200))
         tok = Access(self.cfg).new_token()                 # forgotten password: back to a token from the command line

@@ -56,7 +56,8 @@ from core.central import CentralError
 from core.config import PROFILES, SECTION_SCHEMA, SERVICE_SCHEMA, bind_address
 
 log = logging.getLogger("honeypot.web")
-STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8"),
+          **{f"/img/{n}.png": (f"img/{n}.png", "image/png") for n in ("logo", "emblem", "favicon")}}
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 
 
@@ -118,6 +119,20 @@ class Problem(Exception):
         self.status = status
 
 
+def console_url(w):
+    """Where to open the console, given the web settings."""
+    ip = bind_address(w["bind_ip"])
+    if ip == "0.0.0.0":                                    # every interface: name the one this machine reaches others from
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("192.0.2.1", 9))                # UDP connect only picks a route; nothing is sent
+                shown = s.getsockname()[0]
+            except OSError:
+                shown = "127.0.0.1"
+        return f"https://{shown}:{w['port']}/"
+    return f"{'http' if ipaddress.ip_address(ip).is_loopback else 'https'}://{ip}:{w['port']}/"
+
+
 class Console(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -137,7 +152,7 @@ class Console(http.server.ThreadingHTTPServer):
             self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
             self.tls.load_cert_chain(certificate(d, "jebakan-console"))
         super().__init__((ip, w["port"]), Handler)
-        self.url = f"{'https' if self.tls else 'http'}://{ip if ip != '0.0.0.0' else '<this host>'}:{w['port']}/"
+        self.url = console_url(w)
 
     def finish_request(self, request, addr):
         request.settimeout(30)
@@ -287,7 +302,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def post_access(self, p, b):
         """Switch to a password, or to a new access token. Every other browser is signed out."""
         s, reply = self.server, {"ok": True}
-        self.verify(b)
+        if s.access.method() == "password":        # a token came in a link the operator may never have read
+            self.verify(b)
         if p == ["password"]:
             s.access.set_password(str(b.get("new", "")))
         elif p == ["token"]:

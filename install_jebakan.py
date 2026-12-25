@@ -84,7 +84,7 @@ def install_jebakan():
     
     logger.info("Installation completed successfully")
     print("\nJebakan Honeypot has been installed to /opt/jebakan")
-    print("The console access token is printed above. It is shown once.")
+    print("Each start prints a console link with a new access token. To see it, run: sudo journalctl -u jebakan | grep token")
     print("To start the service, run: sudo systemctl start jebakan")
     print("To enable at boot: sudo systemctl enable jebakan")
 
