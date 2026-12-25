@@ -1,67 +1,142 @@
-# Jebakan: Python Honeypot System
+# Jebakan: Python Honeypot System (Community Edition)
 
-**Jebakan** is a modular, service-rich honeypot platform built to detect, deceive, and document attacker behavior in real time. Designed by Red Cell Security, this Python-based system emulates real-world services across multiple protocols, enabling threat intelligence collection without exposing production assets.
+**Jebakan** is a modular, service-rich honeypot platform built to detect, deceive and document attacker behavior in real time. Designed by Red Cell Security, this Python-based system emulates real-world services across multiple protocols, which lets you collect threat intelligence without exposing production assets. The Community Edition is a complete single honeypot with its own web console. It can also be connected to the Red Cell Security central server, a commercial product that manages multiple honeypots together.
 
 ## Features
 
-- **Eleven services:** SSH, Telnet, FTP, HTTP, MySQL, MSSQL, RDP, VNC, Redis, Elasticsearch and the Docker API
-- **One fake host behind all of them:** each source gets its own in-memory filesystem and shell. A file uploaded over FTP is there when the same address logs in over SSH
-- **Real protocol behaviour:** SFTP, pseudo-terminals, SQL joins and writes, `xp_cmdshell`, Redis file writes, container creation and exec, a live VNC terminal, NetNTLMv2 capture over RDP NLA
-- **Planted credentials:** decoy database, administrator and API secrets, unique to each deployment. Any use raises an alert
-- **Payload capture:** uploads and dropped files stored by SHA-256, never executed
-- **Payload fetching:** files attackers try to download are retrieved for analysis, following droppers up to three stages. Public addresses only, rate limited, never relayed to the attacker
-- **Web console:** start, stop and reconfigure services, replay sessions, edit the fake host, manage alerts
-- **Forwarding:** SIEM (newline-delimited JSON over TCP), webhook and email alerts, ipgeolocation.io enrichment
-- **Scoring:** rule-based risk plus anomaly detection trained on your own events
+- **Multi-Protocol Emulation** - SSH, Telnet, FTP, HTTP, MySQL, MSSQL, RDP, VNC, Redis, Elasticsearch and the Docker API
+- **Shared Fake Host** - Every service presents the same machine. A file an attacker uploads over FTP is there when the same address logs in over SSH
+- **Fake Shell** - Runs loops, conditions, functions, pipes and scripts against an in-memory file system. Nothing an attacker types reaches the real host
+- **Known Exploit Decoys** - The HTTP service answers exploits for routers, cameras, NAS (network attached storage) devices, Apache 2.4.49, PHPUnit, ThinkPHP, PHP-CGI, Confluence, Struts and Spring Boot Actuator
+- **Session Replay** - SSH, Telnet and VNC terminal sessions are recorded and played back in the console. Recordings also open in asciinema
+- **Planted Credentials** - Fake database, administrator and API (application programming interface) credentials are unique to each honeypot. An alert is raised when one is used
+- **Payload Capture** - Uploaded and dropped files are stored by SHA-256 and never executed. Files the attacker tries to download are fetched for analysis
+- **Web Console** - Start, stop and configure each service, change the fake host, review sessions and manage alerts
+- **ML Enhancements** - Machine learning flags events that do not match the normal traffic on your honeypot, on top of a rule-based risk score
+- **Alerting and Forwarding** - Alerts by email and webhook, and events to a SIEM (security information and event management) system as JSON over TCP
 
-## Quick start
+## Installation
+
+### Quick Start
+
+1. Clone the repository
+   ```
+   git clone https://github.com/sec0ps/jebakan.git
+   cd jebakan
+   ```
+
+2. Run the honeypot
+   ```
+   python3 jebakan.py
+   ```
+
+The first run builds a virtual environment in `~/.cache/va-pt/venvs/jebakan`, creates the configuration and prints the console password. The password is only shown once, so save it. If Ubuntu reports that the venv module is missing, install it with `sudo apt install python3-venv` and run Jebakan again.
+
+### Installing as a Service
+
+Run the installer as root to have Jebakan start with the system. It copies the program to `/opt/jebakan`, creates a service account and sets up a systemd service. The same script removes it.
 
 ```
-git clone https://github.com/sec0ps/jebakan.git
-cd jebakan
-python3 jebakan.py
+sudo python3 install_jebakan.py
 ```
 
-The first run builds a virtual environment in `~/.cache/va-pt/venvs/jebakan` (or under `VA_PT_VENV`) and prints the console password once. Nothing is installed system-wide. On Ubuntu, `sudo apt install python3-venv` first if prompted.
+## Web Console
 
-The console is at http://127.0.0.1:8088/. To reach it from another machine (or from Windows when running in WSL mirrored networking), use `python3 jebakan.py --web-bind 0.0.0.0`. It then switches to HTTPS with a self-signed certificate. Only private addresses may connect; change that with `--set web.allow=10.1.2.0/24`.
+The console is at http://127.0.0.1:8088 and only answers on the local machine until you change it. To open it to your management network, give it the name of the network interface to listen on.
 
-| Command | Does |
+```
+python3 jebakan.py --web-bind eth0
+```
+
+Jebakan saves the interface name and looks up its address each time it starts, so the console follows the interface if DHCP (Dynamic Host Configuration Protocol) gives it a new address. An IP address also works, and `0.0.0.0` listens on every interface. The console uses HTTPS with a self-signed certificate whenever it listens on anything other than the local machine, so your browser will show a warning the first time.
+
+The console only accepts connections from private addresses by default. Set your own list with `--set web.allow=10.1.2.0/24`. Keep the console off the interface that faces the internet.
+
+## Command Line
+
+| Command | What it does |
 |---|---|
-| `python3 jebakan.py -d` / `--stop` / `--status` | Background operation |
-| `--services ssh,http` | Run only these this time |
-| `--interaction low\|medium\|high` | Set the level for every service |
-| `--set services.ssh.port=22` | Change any setting from the shell |
-| `--reset-password` | New console password |
+| `python3 jebakan.py -d` | Run in the background |
+| `python3 jebakan.py --status` | Show whether it is running |
+| `python3 jebakan.py --stop` | Stop it |
+| `--services ssh,http` | Run only these services this time |
+| `--interaction low\|medium\|high` | Set the interaction level for every service |
+| `--set services.ssh.port=22` | Change any setting |
+| `--web-bind eth0` | Set the interface or address the console listens on |
+| `--web-port 9000` | Set the console port |
 | `--no-web` | Run without the console |
-| `--update` | Fast-forward from GitHub. Refuses if you have local changes |
+| `--reset-password` | Create a new console password |
+| `--enroll TOKEN` | Connect to a central server |
+| `--unenroll` | Disconnect from the central server |
+| `--update` | Update from GitHub. It stops if you have changed any of the program files |
+| `--version` | Show the version, which is the GitHub commit |
 
-To run it as a service instead: `sudo python3 install_jebakan.py`.
+## Services and Ports
 
-## Version
+| Service | Port | | Service | Port |
+|---|---|---|---|---|
+| SSH | 2222 | | RDP | 3389 |
+| Telnet | 2323 | | VNC | 5900 |
+| FTP | 2121 | | Redis | 6379 |
+| HTTP | 8080 | | Elasticsearch | 9200 |
+| MySQL | 3306 | | Docker API | 2375 |
+| MSSQL | 1433 | | | |
 
-The version is the Git commit, shown by `--version`, at startup and in the console. `+local` means tracked files have been edited. `version.txt` is a placeholder that GitHub fills in for ZIP downloads; leave it alone.
+All eleven services run by default. Turn off the ones you do not want in the console.
 
-## Ports
+Each service has three interaction levels. Low answers like the real service and records login attempts, but never lets anyone in. Medium accepts logins and gives limited responses. High, which is the default, gives the attacker the full fake environment.
 
-The defaults are above 1023 so no privileges are needed. To catch traffic on the real ports, redirect them:
+Ports below 1024 need root, so SSH, Telnet, FTP and HTTP use higher ports by default. Attackers look for these services on their standard ports, so redirect that traffic to Jebakan. An installed service can also use the standard ports directly. Move your own SSH service to another port first or you will lose access to the machine.
 
 ```
 sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-ports 2222
 ```
 
-Move your own SSH daemon first.
+## Payload Fetching
 
-## Where things are
+When an attacker runs `wget` or `curl` in the fake shell, Jebakan downloads the file separately and stores it for analysis. It reads downloaded scripts for further links and follows them up to three stages. It only connects to public addresses and limits how often it connects to each one. The attacker never receives the downloaded file.
 
-`config/honeypot.json` holds settings, `data/jebakan.db` events, `data/captures/` payloads, `logs/honeypot_attacks.json` the event log in the 1.0.x line format with added fields. Files in `data/http/` are served by the HTTP service ahead of the built-in pages.
+The honeypot connects to attacker infrastructure when it does this, which shows them its address. Turn it off under Settings and then Payload fetching if you do not want that.
+
+## Connecting to a Central Server
+
+A honeypot runs on its own until it is enrolled with a central server. The central server is a commercial product from Red Cell Security that manages multiple honeypots from one console. Contact operations@redcellsecurity.org for a demo, pricing or to purchase it.
+
+To connect a honeypot, create an enrollment token on the central server and paste it into the honeypot's console under Settings and then Central server. You can also enroll from the command line.
+
+```
+python3 jebakan.py --enroll TOKEN
+```
+
+The token identifies the server's certificate, so the honeypot will not enroll with anything else. All traffic is encrypted and both sides prove who they are with certificates. The honeypot opens every connection, so you do not need to allow inbound traffic to it from the server.
+
+The server receives events from the time of enrollment and can change settings, start and stop services and request captured files. It cannot run commands on the honeypot. If the server cannot be reached, the honeypot keeps running and sends the stored events when the connection returns. The protocol is described in `docs/PROTOCOL.md`.
+
+## Files
+
+| Location | Content |
+|---|---|
+| `config/honeypot.json` | Settings |
+| `data/jebakan.db` | Events and sessions, kept for 90 days by default |
+| `data/captures/` | Captured files. Treat these as live malware |
+| `data/tty/` | Terminal recordings |
+| `data/http/` | Your own pages. The HTTP service uses these before its built-in pages |
+| `logs/honeypot_attacks.json` | Event log in JSON |
 
 ## Security Considerations
 
-- **Network Isolation**: Always run honeypots in isolated networks
-- **Resource Monitoring**: Monitor system resources to prevent compromise
-- **Legal Compliance**: Ensure your honeypot deployment complies with local laws
-- **Data Privacy**: Be mindful of what data you collect and how you store it
+- **Network Isolation** - Always run honeypots in isolated networks. Block connections from the honeypot to your internal systems
+- **Resource Monitoring** - Monitor system resources to prevent compromise
+- **Legal Compliance** - Ensure your honeypot deployment complies with local laws
+- **Data Privacy** - Be mindful of what data you collect and how you store it. Attackers sometimes enter real credentials
+
+## Testing
+
+The tests check the fake shell, the payload fetcher and the central server connection. They run on the local machine and need no internet access.
+
+```
+~/.cache/va-pt/venvs/jebakan/bin/python -m unittest discover -s tests
+```
 
 ## Disclaimer
 
@@ -77,7 +152,7 @@ For professional services, integrations, or support contact: operations@redcells
 **Email**: keith@redcellsecurity.org  
 **Website**: www.redcellsecurity.org  
 
-© 2025 Keith Pachulski. All rights reserved.
+© 2025-2026 Keith Pachulski. All rights reserved.
 
 **License**: This software is licensed under the MIT License. You are free to use, modify, and distribute this software in accordance with the terms of the license.
 
