@@ -14,7 +14,7 @@ const h = (tag, props, ...kids) => {
 };
 const svg = (tag, props, ...kids) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in props) e.setAttribute(k, props[k]); e.append(...kids); return e; };
 const app = document.getElementById("app");
-const NAMES = {ssh: "SSH", http: "HTTP", ftp: "FTP", telnet: "Telnet", mysql: "MySQL", mssql: "MSSQL", rdp: "RDP", vnc: "VNC", redis: "Redis", elasticsearch: "Elasticsearch", docker: "Docker API", console: "Console"};
+const NAMES = {ssh: "SSH", http: "HTTP", ftp: "FTP", telnet: "Telnet", mysql: "MySQL", mssql: "MSSQL", rdp: "RDP", vnc: "VNC", redis: "Redis", elasticsearch: "Elasticsearch", docker: "Docker API", console: "Console", central: "Central server"};
 const KINDS = {connection: "Connection", auth: "Login attempt", login: "Logged in", command: "Command", attack: "Attack", payload: "File", honeytoken: "Decoy used", info: "Detail", system: "Honeypot"};
 const LEVELS = {low: "Low", medium: "Medium", high: "High"};
 let timer = 0, gen = 0, dirty = false;
@@ -94,6 +94,7 @@ async function overview(p, q, ok) {
   const fact = (n, l) => h("div", null, h("dt", null, l), h("dd", null, n.toLocaleString()));
   const bad = Object.entries(st.delivery), y = scrollY;
   frame("overview", h("div", {class: "top"}, h("h1", null, "Last 24 hours")),
+    st.central.enrolled && (st.central.revoked || st.central.error) ? h("p", {class: "note"}, "Central server: " + st.central.error) : null,
     bad.map(([k, v]) => h("p", {class: "note"}, "Not delivering to " + k + ": " + v)),
     st.dropped ? h("p", {class: "note"}, st.dropped + " events were dropped because they arrived faster than the disk could store them.") : null,
     h("dl", {class: "facts"}, fact(o.totals.sources, "sources"), fact(o.totals.sessions, "sessions"), fact(o.totals.logins, "successful logins"), fact(o.totals.payloads, "files captured")),
@@ -126,7 +127,31 @@ async function sessions(p, q, ok) {
     h("select", {"aria-label": "Service", onchange: e => set("service", e.target.value)}, opt("", "Every service", f.service || ""), Object.keys(NAMES).slice(0, 11).map(n => opt(n, NAMES[n], f.service))),
     h("input", {"aria-label": "Source address", placeholder: "Source address", value: f.ip || "", onchange: e => set("ip", e.target.value.trim())})), t, d.sessions.length === 100 ? more : null);
 }
+// Plays an asciicast. Handles what the fake shell prints: text, CR, LF, backspace and clear screen.
+function player(cast) {
+  const ev = cast.split("\n").slice(1).filter(Boolean).map(l => JSON.parse(l)), pre = h("pre", {class: "term", tabindex: 0}), at = h("span", {class: "dim"});
+  let i = 0, run = 0, lines = [""], y = 0, x = 0;
+  const reset = () => { i = 0; lines = [""]; y = x = 0; pre.textContent = ""; };
+  const put = t => {
+    if (t.includes("\x1b[2J")) { lines = [""]; y = x = 0; }
+    for (const c of t.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")) {
+      if (c === "\r") x = 0; else if (c === "\n") { y++; lines[y] ??= ""; } else if (c === "\b") x = Math.max(0, x - 1);
+      else if (c >= " " || c === "\t") { lines[y] = lines[y].slice(0, x).padEnd(x) + c + lines[y].slice(x + 1); x++; }
+    }
+    if (lines.length > 2000) { const cut = lines.length - 2000; lines = lines.slice(cut); y -= cut; }
+    pre.textContent = lines.join("\n") + "\u2588"; pre.scrollTop = pre.scrollHeight;
+  };
+  const step = () => {
+    clearTimeout(run); run = 0;
+    if (!pre.isConnected || i >= ev.length) { btn.textContent = "Play again"; return; }
+    put(ev[i][2]); at.textContent = span(ev[i][0]) + " of " + span(ev.at(-1)[0]); i++;
+    run = i < ev.length ? setTimeout(step, Math.min(1500, (ev[i][0] - ev[i - 1][0]) * 1000)) : setTimeout(step, 0);
+  };
+  const btn = h("button", {onclick: () => { if (run) { clearTimeout(run); run = 0; btn.textContent = "Resume"; } else { if (i >= ev.length) reset(); btn.textContent = "Pause"; run = 1; step(); } }}, "Pause");
+  return [h("div", {class: "bar"}, btn, h("button", {onclick: () => { clearTimeout(run); while (i < ev.length) put(ev[i++][2]); run = 0; at.textContent = ""; btn.textContent = "Play again"; }}, "Skip to end"), at), pre, () => { run = 1; step(); }];
+}
 function line(e) {
+  if (e.kind === "output") return ["out", e.data.text.replace(/\n$/, "") + (e.data.size > e.data.text.length ? "\n[" + size(e.data.size) + " in total]" : "")];
   const d = e.data, s = x => typeof x === "string" ? x : JSON.stringify(x);
   if (e.kind === "command" || e.kind === "attack" && d.path) {
     let t = d.query || (d.method ? d.method + " " + d.target : e.command);
@@ -141,8 +166,12 @@ function line(e) {
 async function session(id, ok) {
   const d = await api("sessions/" + encodeURIComponent(id)); if (!ok()) return;
   const s = d.session, old = document.querySelector(".term"), stick = !old || old.scrollTop + old.clientHeight > old.scrollHeight - 30, pos = old ? old.scrollTop : 0;
-  const term = h("div", {class: "term m", tabindex: 0}, d.events.map(e => { const [c, t] = line(e); return h("div", {class: c}, h("time", null, clock(e.ts)), h("span", null, t)); }));
-  frame("sessions", h("div", {class: "top"}, h("h1", null, NAMES[s.service] + " from " + s.ip), h("span", {class: "sp"}), s.live ? h("button", {class: "warn", onclick: act(async () => { await api("kick/" + s.id, "POST"); }, "Disconnected")}, "Disconnect") : null),
+  const term = h("div", {class: "term m", tabindex: 0}, d.events.map(e => { const [c, t] = line(e); return h("div", {class: c}, h("time", null, e.kind === "output" ? "" : clock(e.ts)), h("span", null, t)); }));
+  const play = act(async () => {
+    const r = await fetch("/api/sessions/" + s.id + "/cast"); if (!r.ok) throw new Error("There is no recording of this session");
+    clearTimeout(timer); const [bar, pre, go] = player(await r.text()); term.replaceWith(h("div", null, h("p", null, h("button", {onclick: route}, "Back to transcript")), bar, pre)); go();
+  });
+  frame("sessions", h("div", {class: "top"}, h("h1", null, NAMES[s.service] + " from " + s.ip), h("span", {class: "sp"}), d.recorded ? [h("button", {onclick: play}, "Replay"), h("a", {class: "btn", href: "/api/sessions/" + s.id + "/cast", download: true}, "Download recording")] : null, s.live ? h("button", {class: "warn", onclick: act(async () => { await api("kick/" + s.id, "POST"); }, "Disconnected")}, "Disconnect") : null),
     h("p", {class: "dim"}, "Started " + when(s.start) + (s.live ? ", still connected" : s.end ? ", lasted " + span(s.end - s.start) : "") + (place(s.geo) ? ". " + place(s.geo) + (s.geo.asn ? ", " + s.geo.asn : "") : "") + ". Source port " + s.port + "."),
     h("p", null, h("a", {href: "#/sessions?ip=" + s.ip}, "All sessions from this source")),
     term, d.captures.length ? h("section", null, h("h2", null, "Files captured"), table(["Name", "How", "#Size"], d.captures.map(c => row("#/files/" + c.sha256, h("td", null, h("span", {class: "m"}, c.name)), h("td", null, c.source), h("td", {class: "num"}, size(c.size)))), "")) : null);
@@ -239,11 +268,21 @@ async function deception(p, q, ok) {
 }
 async function settings(p, q, ok) {
   const c = await api("config"); if (!ok()) return;
-  const T = [["network", "Network"], ["alerts", "Alerts"], ["siem-server", "SIEM forwarding"], ["fetch", "Payload fetching"], ["storage", "Storage"], ["analytics", "Analytics"], ["console", "Console"]], s = T.some(t => t[0] === p[0]) ? p[0] : "network", w = c.config.web;
+  const T = [["network", "Network"], ["alerts", "Alerts"], ["siem-server", "SIEM forwarding"], ["fetch", "Payload fetching"], ["storage", "Storage"], ["analytics", "Analytics"], ["central", "Central server"], ["console", "Console"]], s = T.some(t => t[0] === p[0]) ? p[0] : "network", w = c.config.web;
   const pw = ["Current password", "New password", "New password again"].map((l, i) => h("input", {type: "password", "aria-label": l, autocomplete: i ? "new-password" : "current-password"}));
+  const cs = s === "central" ? (await api("state")).central : null; if (!ok()) return;
+  const tok = h("textarea", {id: "tok", rows: 4, spellcheck: "false", placeholder: "jebakan1."});
+  const central = () => cs.enrolled ? h("div", {class: "form"},
+      h("p", null, cs.revoked ? "The server no longer accepts this honeypot. Disconnect, then enroll again with a new token." : cs.error ? cs.error + ". Events are kept here and sent when it is back." : cs.last_contact ? "Connected. Last contact " + when(cs.last_contact) + "." : "Connecting."),
+      h("p", null, "Server ", h("code", null, cs.url), h("br"), "Honeypot ID ", h("code", null, cs.honeypot_id), h("br"), cs.backlog.toLocaleString() + " events waiting to be sent"),
+      h("p", {class: "dim"}, cs.managed ? "The server sets the configuration (version " + cs.config_version + "), so services, deception and settings are read-only here." : "The server has not sent a configuration, so everything can still be changed here."),
+      h("div", {class: "bar"}, h("button", {class: "warn", onclick: act(async () => { if (!confirm("Disconnect from the central server? It stops receiving events from this honeypot.")) return; await api("central/disconnect", "POST"); route(); toast("Disconnected"); })}, "Disconnect")))
+    : h("form", {class: "form", onsubmit: async e => { e.preventDefault(); const b = e.target.querySelector("button"); b.disabled = true; try { await api("central/enroll", "POST", {token: tok.value}); toast("Connected"); route(); } catch (x) { toast(x.message, true); b.disabled = false; } }},
+      h("p", null, "This honeypot runs on its own. To manage it with others, create an enrollment token on your central server and paste it here."),
+      h("div", {class: "f"}, h("label", {for: "tok"}, "Enrollment token"), h("div", null, tok, h("div", {class: "help"}, "Works once. Only events from now on are sent."))), h("div", {class: "bar"}, h("button", {class: "pri"}, "Connect")));
   const test = ch => h("button", {type: "button", onclick: act(() => api("testalert", "POST", {channel: ch}), "Test alert sent")}, "Test " + ch);
   frame("settings", h("div", {class: "top"}, h("h1", null, "Settings")), h("div", {class: "split"}, h("div", {class: "side"}, T.map(([k, l]) => h("a", {href: "#/settings/" + k, "aria-current": k === s ? "true" : null}, l))),
-    s === "console" ? h("div", null, h("form", {class: "form", onsubmit: async e => { e.preventDefault(); try { if (pw[1].value !== pw[2].value) throw new Error("The new passwords do not match"); await api("password", "POST", {current: pw[0].value, new: pw[1].value}); pw.forEach(x => x.value = ""); toast("Password changed. Other browsers were signed out."); } catch (x) { toast(x.message, true); } }},
+    s === "central" ? central() : s === "console" ? h("div", null, h("form", {class: "form", onsubmit: async e => { e.preventDefault(); try { if (pw[1].value !== pw[2].value) throw new Error("The new passwords do not match"); await api("password", "POST", {current: pw[0].value, new: pw[1].value}); pw.forEach(x => x.value = ""); toast("Password changed. Other browsers were signed out."); } catch (x) { toast(x.message, true); } }},
       pw.map(i => h("div", {class: "f"}, h("span", {class: "lab"}, i.getAttribute("aria-label")), i)), h("div", {class: "bar"}, h("button", {class: "pri"}, "Change password"))),
       h("p", null, "Version ", h("code", null, c.version), "."), h("p", null, "This console listens on ", h("code", null, w.bind_ip + ":" + w.port), " and accepts connections from ", h("code", null, w.allow.join(", ")), "."), h("p", {class: "dim"}, "Those are set from the command line, so a mistake here cannot lock you out: ", h("code", null, "python3 jebakan.py --set web.allow=10.0.0.0/8")))
       : form(c.sections[s], c.config[s], v => api("section/" + s, "PUT", v).then(() => { }), s === "network" ? "Saving restarts running services." : s === "alerts" ? "Save before testing." : "", s === "alerts" ? [test("webhook"), test("email")] : null)));

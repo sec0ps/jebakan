@@ -57,6 +57,11 @@ class Session:
         self.last = time.time()
         self.hub.log_attack(self.service, self.ip, self.port, event, data, kind=kind, session=self.id)
 
+    def output(self, text):
+        """What the fake shell answered. Kept for the session view only: not scored, alerted on or forwarded."""
+        if text:
+            self.hub.log_attack(self.service, self.ip, self.port, "output", {"text": text[:12000], "size": len(text)}, kind="output", session=self.id)
+
     def command(self, text, name=None, **data):
         """An interactive command or query. Shells log the raw text; databases pass name= and keep the text in data."""
         if name:

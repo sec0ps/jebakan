@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 MAX_DATA = 16384          # stored bytes of additional_data per event
 INDICATORS = ("wget", "curl", "chmod", "base64", "eval", "/bin/sh", "nc ", "ncat", "/dev/tcp", "/etc/shadow", "crontab",
               "authorized_keys", "xmrig", "stratum+tcp", "xp_cmdshell", "powershell", "certutil", "iptables", "nohup", "history -c")
+QUIET = ("system", "output")          # kinds that are not attacker actions
 KIND_RISK = {"honeytoken": 0.9, "payload": 0.7, "attack": 0.5, "login": 0.4, "command": 0.2, "auth": 0.1}
 FEATURES = 9
 
@@ -126,6 +127,8 @@ class EventHub:
             db.executescript(SCHEMA)
             # sessions left open by a crash never got an end time
             db.execute("UPDATE sessions SET end=start WHERE end IS NULL")
+            # event ids restart if this database is deleted; the stream id lets a central server tell the two apart
+            db.execute("INSERT OR IGNORE INTO meta VALUES('stream', lower(hex(randomblob(16))))")
         os.chmod(self.db_path, 0o600)
         self.q = queue.Queue(20000)
         self.dropped = 0
@@ -138,6 +141,8 @@ class EventHub:
         self.capture_lock = threading.Lock()
         self.delivery_error = {}
         self.fetcher = Fetcher(cfg, self)
+        self.tty_dir = os.path.join(os.path.dirname(self.db_path), "tty")
+        os.makedirs(self.tty_dir, mode=0o700, exist_ok=True)
         self.stopped = threading.Event()
         rot = c["logging"]["rotation"]
         self.jsonl = logging.handlers.RotatingFileHandler(
@@ -179,6 +184,10 @@ class EventHub:
 
     def session_close(self, s):
         self._put(("close", (time.time(), s.id)))
+
+    def record(self, sess):
+        """Terminal recording for one interactive session (asciicast v2, plays in asciinema)."""
+        return Recorder(os.path.join(self.tty_dir, sess.id + ".cast"), self)
 
     def capture(self, sess, data, name, source, scan=True):
         """Store an attacker-supplied file by hash, never executable. Returns the hash, or None if over the limits."""
@@ -241,10 +250,12 @@ class EventHub:
             self._store_event(db, v)
 
     def _store_event(self, db, ev):
-        ev["risk"], ev["anomaly"] = (0.0, 0) if ev["kind"] == "system" else self._score(ev)
+        ev["risk"], ev["anomaly"] = (0.0, 0) if ev["kind"] in QUIET else self._score(ev)
         db.execute("INSERT INTO events(ts,service,ip,port,session,kind,command,risk,anomaly,data) VALUES(?,?,?,?,?,?,?,?,?,?)",
                    (ev["ts"], ev["service"], ev["ip"], ev["port"], ev["session"], ev["kind"], ev["command"], ev["risk"],
                     ev["anomaly"], json.dumps(ev["data"], default=str)))
+        if ev["kind"] == "output":
+            return
         if ev["session"]:
             db.execute("UPDATE sessions SET commands=commands+?, risk=MAX(risk,?) WHERE id=?",
                        (ev["kind"] == "command", ev["risk"], ev["session"]))
@@ -294,7 +305,7 @@ class EventHub:
         while self.running:
             try:
                 with self.db() as db:
-                    rows = db.execute("SELECT ts,service,ip,kind,command,data FROM events WHERE kind!='system' ORDER BY id DESC LIMIT 20000").fetchall()
+                    rows = db.execute("SELECT ts,service,ip,kind,command,data FROM events WHERE kind NOT IN ('system','output') ORDER BY id DESC LIMIT 20000").fetchall()
                 if len(rows) >= 200:
                     prof, X = {}, []
                     for r in reversed(rows):
@@ -390,7 +401,7 @@ class EventHub:
                 with self.db() as db:
                     row = db.execute("SELECT v FROM meta WHERE k='siem_last'").fetchone()
                     last = int(row[0]) if row else 0
-                    rows = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 500", (last,)).fetchall()
+                    rows = db.execute("SELECT * FROM events WHERE id>? AND kind!='output' ORDER BY id LIMIT 500", (last,)).fetchall()
                 if rows:
                     with socket.create_connection((s["ip_address"], int(s["port"])), 5) as sock:
                         for r in rows:
@@ -458,6 +469,9 @@ class EventHub:
                 for e in os.scandir(self.capture_dir):
                     if e.name not in keep and e.stat().st_mtime < cut:
                         os.unlink(e.path)
+                for e in os.scandir(self.tty_dir):
+                    if e.stat().st_mtime < cut:
+                        os.unlink(e.path)
             except Exception:
                 log.exception("prune failed")
             self.stopped.wait(21600)
@@ -467,6 +481,36 @@ class EventHub:
         self.stopped.set()
         self.q.put(None)
         self.writer.join(5)
+
+
+class Recorder:
+    """Writes what the terminal showed, with timing. Stops quietly at its size limits."""
+    MAX_FILE, MAX_TOTAL = 2 << 20, 512 << 20
+
+    def __init__(self, path, hub):
+        self.start, self.left, self.f = time.time(), self.MAX_FILE, None
+        try:
+            if not os.path.exists(path):
+                if sum(e.stat().st_size for e in os.scandir(hub.tty_dir)) > self.MAX_TOTAL:
+                    return
+                self.f = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", buffering=1)
+                self.f.write(json.dumps({"version": 2, "width": 80, "height": 24, "timestamp": int(self.start)}) + "\n")
+        except OSError as e:
+            log.error("terminal recording: %s", e)
+
+    def write(self, text):
+        if self.f and self.left > 0:
+            line = json.dumps([round(time.time() - self.start, 3), "o", text[:65536]]) + "\n"
+            self.left -= len(line)
+            try:
+                self.f.write(line)
+            except OSError:
+                self.f = None
+
+    def close(self):
+        if self.f:
+            self.f.close()
+            self.f = None
 
 
 class _Closing:

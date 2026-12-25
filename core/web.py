@@ -51,7 +51,8 @@ import time
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import parse_qsl, urlsplit
 
-from core.config import PROFILES, SECTION_SCHEMA, SERVICE_SCHEMA
+from core.central import CentralError
+from core.config import PROFILES, SECTION_SCHEMA, SERVICE_SCHEMA, bind_address
 
 log = logging.getLogger("honeypot.web")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"), "/style.css": ("style.css", "text/css; charset=utf-8")}
@@ -80,25 +81,27 @@ class Console(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, cfg, hub, manager, version):
-        self.cfg, self.hub, self.mgr, self.version = cfg, hub, manager, version
+    def __init__(self, cfg, hub, manager, version, central):
+        self.cfg, self.hub, self.mgr, self.version, self.central = cfg, hub, manager, version, central
         w = cfg.snapshot()["web"]
         self.allow = [ipaddress.ip_network(n, strict=False) for n in w["allow"]]
         self.sessions, self.fails, self.slock = {}, {}, threading.Lock()
         self.tls = None
-        if not ipaddress.ip_address(w["bind_ip"]).is_loopback:       # credentials would cross the network
+        ip = bind_address(w["bind_ip"])
+        if not ipaddress.ip_address(ip).is_loopback:       # credentials would cross the network
             from services.rdp_service import certificate
             d = os.path.join(os.path.dirname(hub.db_path), "keys")
             os.makedirs(d, mode=0o700, exist_ok=True)
             self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
             self.tls.load_cert_chain(certificate(d, "jebakan-console"))
-        super().__init__((w["bind_ip"], w["port"]), Handler)
-        self.url = f"{'https' if self.tls else 'http'}://{w['bind_ip'] if w['bind_ip'] != '0.0.0.0' else '<this host>'}:{w['port']}/"
+        super().__init__((ip, w["port"]), Handler)
+        self.url = f"{'https' if self.tls else 'http'}://{ip if ip != '0.0.0.0' else '<this host>'}:{w['port']}/"
 
     def verify_request(self, request, addr):
-        """Addresses outside web.allow are dropped before a byte is exchanged."""
-        return any(ipaddress.ip_address(addr[0]) in n for n in self.allow)
+        """Addresses outside web.allow are dropped before a byte is exchanged. This machine is always allowed."""
+        ip = ipaddress.ip_address(addr[0])
+        return ip.is_loopback or any(ip in n for n in self.allow)
 
     def finish_request(self, request, addr):
         request.settimeout(30)
@@ -203,7 +206,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, r)
         except Problem as e:
             self.reply(e.status, {"error": str(e)})
-        except ValueError as e:                    # config validation
+        except (ValueError, CentralError) as e:    # config validation, enrollment
             self.reply(400, {"error": str(e)})
         except (OSError, ssl.SSLError):
             raise
@@ -272,21 +275,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = self.server
         c, live = s.cfg.snapshot(), s.mgr.live()
         return {"version": s.version, "hostname": c["deception"]["system_info"]["hostname"], "started": s.hub.started, "dropped": s.hub.dropped, "queued": s.hub.q.qsize(),
-                "delivery": s.hub.delivery_error, "model": s.hub.model is not None, "analytics": c["analytics"]["enabled"],
+                "delivery": s.hub.delivery_error, "model": s.hub.model is not None, "central": s.central.status(), "analytics": c["analytics"]["enabled"],
                 "services": [{"name": n, "port": v["port"], "enabled": v["enabled"], "level": v["interaction_level"], "running": n in live, "live": len(live.get(n, [])), "error": s.mgr.errors.get(n)} for n, v in c["services"].items()]}
 
     def get_overview(self, p, b):
         now = time.time()
         since = now - 86400
         strip = {}
-        for r in self.rows("SELECT service, CAST((ts-?)/900 AS INT) b, SUM(kind='connection') c, SUM(kind='login') l, SUM(kind='honeytoken') h, SUM(kind='payload') p FROM events WHERE ts>? AND kind!='system' GROUP BY 1,2", (since, since)):
+        for r in self.rows("SELECT service, CAST((ts-?)/900 AS INT) b, SUM(kind='connection') c, SUM(kind='login') l, SUM(kind='honeytoken') h, SUM(kind='payload') p FROM events WHERE ts>? AND kind NOT IN ('system','output') GROUP BY 1,2", (since, since)):
             strip.setdefault(r["service"], {})[min(r["b"], 95)] = [r["c"], r["l"], r["h"] + r["p"]]
         one = lambda q: self.rows(q, (since,))[0]["n"]
         J = "json_extract(data,'$.%s')"
         return {"since": since, "strip": strip,
-                "totals": {"sources": one("SELECT COUNT(DISTINCT ip) n FROM events WHERE ts>? AND kind!='system'"), "sessions": one("SELECT COUNT(*) n FROM sessions WHERE start>?"),
+                "totals": {"sources": one("SELECT COUNT(DISTINCT ip) n FROM events WHERE ts>? AND kind NOT IN ('system','output')"), "sessions": one("SELECT COUNT(*) n FROM sessions WHERE start>?"),
                            "logins": one("SELECT COUNT(*) n FROM events WHERE ts>? AND kind='login'"), "payloads": one("SELECT COUNT(DISTINCT sha256) n FROM captures WHERE ts>?")},
-                "sources": self.geo(self.rows("SELECT ip, COUNT(*) n, MAX(risk) risk, GROUP_CONCAT(DISTINCT service) services, MAX(ts) last FROM events WHERE ts>? AND kind!='system' GROUP BY ip ORDER BY n DESC LIMIT 8", (since,))),
+                "sources": self.geo(self.rows("SELECT ip, COUNT(*) n, MAX(risk) risk, GROUP_CONCAT(DISTINCT service) services, MAX(ts) last FROM events WHERE ts>? AND kind NOT IN ('system','output') GROUP BY ip ORDER BY n DESC LIMIT 8", (since,))),
                 "credentials": self.rows(f"SELECT {J % 'username'} u, {J % 'password'} p, COUNT(*) n FROM events WHERE ts>? AND kind='auth' AND command='login_attempt' GROUP BY 1,2 ORDER BY n DESC LIMIT 8", (since,)),
                 "commands": self.rows("SELECT command, COUNT(*) n FROM events WHERE ts>? AND kind='command' AND service IN ('ssh','telnet','vnc','docker') AND command NOT LIKE 'docker_api%' GROUP BY 1 ORDER BY n DESC LIMIT 8", (since,)),
                 "alerts": self.rows("SELECT * FROM alerts ORDER BY id DESC LIMIT 6")}
@@ -304,8 +307,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.query.get("q"):
             w.append("(instr(lower(command),lower(?)) OR instr(lower(data),lower(?)))")
             a += [self.query["q"]] * 2
-        if self.query.get("kind") != "system":
-            w.append("kind!='system'")
+        if self.query.get("kind") not in ("system", "output"):
+            w.append("kind NOT IN ('system','output')")
         return w, a
 
     def get_events(self, p, b):
@@ -332,7 +335,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ev = self.rows("SELECT id,ts,kind,command,risk,data FROM events WHERE session=? ORDER BY id LIMIT 3000", (p[0],))
             for e in ev:
                 e["data"] = json.loads(e["data"])
-            return {"session": dict(self.geo(s)[0], live=p[0] in live), "events": ev, "captures": self.rows("SELECT * FROM captures WHERE session=?", (p[0],))}
+            cast = os.path.join(self.server.hub.tty_dir, s[0]["id"] + ".cast")
+            if p[1:] == ["cast"]:
+                try:
+                    with open(cast, "rb") as f:
+                        return self.reply(200, f.read(), "application/x-asciicast", [("Content-Disposition", f'attachment; filename="jebakan-{s[0]["id"]}.cast"')])
+                except FileNotFoundError:
+                    raise Problem(404, "There is no recording of this session")
+            return {"recorded": os.path.exists(cast), "session": dict(self.geo(s)[0], live=p[0] in live), "events": ev, "captures": self.rows("SELECT * FROM captures WHERE session=?", (p[0],))}
         w, a = self.where(("service", "ip"))
         if self.query.get("show") == "in":
             w.append("authed=1")
@@ -371,6 +381,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def audit(self, action, **d):
         self.server.hub.log_attack("console", "system", 0, action, dict(d, operator=self.client_address[0]), kind="system")
 
+    def local_edits(self):
+        if self.server.central.managed():
+            raise Problem(409, "The central server sets this honeypot's configuration. Change it there, or disconnect under Settings")
+
+    def post_central(self, p, b):
+        c = self.server.central
+        if p == ["enroll"]:
+            c.enroll(str(b.get("token", "")))
+            self.audit("central_enrolled", server=c.id["url"])
+        elif p == ["disconnect"]:
+            self.audit("central_disconnected")
+            c.unenroll()
+        else:
+            raise Problem(404, "Not found")
+        return c.status()
+
     def service(self, name):
         if name not in SERVICE_SCHEMA:
             raise Problem(404, "No such service")
@@ -387,6 +413,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def put_services(self, p, b):
         n, s = self.service(p[0] if p else ""), self.server
+        self.local_edits()
         s.cfg.update_service(n, b)
         self.audit("service_config_changed", service=n, settings=sorted(b))
         with s.mgr.lock:
@@ -397,6 +424,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def put_section(self, p, b):
         if not p or p[0] not in SECTION_SCHEMA:
             raise Problem(404, "No such section")
+        self.local_edits()
         s = self.server
         s.cfg.update_section(p[0], b)
         self.audit("settings_changed", section=p[0], settings=sorted(b))
@@ -407,6 +435,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def post_profile(self, p, b):
         if not p or p[0] not in PROFILES:
             raise Problem(404, "No such profile")
+        self.local_edits()
         self.server.cfg.apply_profile(p[0])
         self.audit("profile_applied", profile=p[0])
         self.server.mgr.sync_enabled()

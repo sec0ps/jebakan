@@ -128,8 +128,10 @@ def parse_args():
     p.add_argument("--services", help="comma-separated services to run this time, or 'all'")
     p.add_argument("--interaction", choices=["low", "medium", "high"], help="set and save the interaction level for every service")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="set and save a setting, e.g. --set services.ssh.port=22 --set web.port=9000")
-    p.add_argument("--web-bind", metavar="IP", help="set and save the console address (default 127.0.0.1)")
+    p.add_argument("--web-bind", metavar="ADDRESS", help="set and save where the console listens: an interface name such as eth0, or an IP address (default 127.0.0.1)")
     p.add_argument("--web-port", type=int, metavar="PORT", help="set and save the console port")
+    p.add_argument("--enroll", metavar="TOKEN", help="connect this honeypot to a central server (- reads the token from standard input)")
+    p.add_argument("--unenroll", action="store_true", help="disconnect from the central server")
     p.add_argument("--no-web", action="store_true", help="run without the web console")
     p.add_argument("--reset-password", action="store_true", help="generate a new console password")
     p.add_argument("--update", action="store_true", help="update from GitHub (fast-forward only, refuses if there are local changes)")
@@ -242,7 +244,7 @@ def daemonize(log_path):
 
 def set_values(cfg, args):
     """Apply --set, --web-*, and --interaction through the same validation the console uses."""
-    from core.config import SECTION_SCHEMA, SERVICE_SCHEMA, validate
+    from core.config import SECTION_SCHEMA, SERVICE_SCHEMA, bind_address, validate
     for item in args.set:
         key, eq, raw = item.partition("=")
         if not eq:
@@ -260,8 +262,11 @@ def set_values(cfg, args):
                 if parts[1] == "allow":
                     import ipaddress
                     val = [str(ipaddress.ip_network(x.strip(), strict=False)) for x in (val if isinstance(val, list) else raw.split(","))]
+                elif parts[1] == "bind_ip":
+                    val = raw.strip()
+                    bind_address(val)
                 else:
-                    val = validate({"bind_ip": "ip", "port": "port", "session_minutes": "int:5:10080"}.get(parts[1], "str"), raw, key)
+                    val = validate({"port": "port", "session_minutes": "int:5:10080"}.get(parts[1], "str"), raw, key)
                 cfg.data["web"][parts[1]] = val
                 cfg.save()
             elif parts[0] in SECTION_SCHEMA and len(parts) > 1:
@@ -276,7 +281,8 @@ def set_values(cfg, args):
     if args.web_bind or args.web_port:
         try:
             if args.web_bind:
-                cfg.data["web"]["bind_ip"] = validate("ip", args.web_bind, "--web-bind")
+                bind_address(args.web_bind.strip())                  # checks it; the name itself is saved
+                cfg.data["web"]["bind_ip"] = args.web_bind.strip()
             if args.web_port:
                 cfg.data["web"]["port"] = validate("port", args.web_port, "--web-port")
         except ValueError as e:
@@ -300,6 +306,7 @@ def main():
     from core.config import SERVICE_SCHEMA, Config
     from core.events import EventHub, SafeFormatter
     from core.manager import Manager
+    from core.central import Central, CentralError, Identity, enroll
     from core.web import Console, hash_password
 
     os.umask(0o077)
@@ -335,6 +342,18 @@ def main():
         if d.startswith(BASE + os.sep) and not os.path.exists(os.path.join(d, ".gitignore")):
             with open(os.path.join(d, ".gitignore"), "w") as f:      # credentials and captures must not be committed
                 f.write("*\n")
+    central_dir = os.path.join(os.path.dirname(cfg.resolve(c["storage"]["db_path"])), "central")
+    if args.enroll or args.unenroll:                                  # a running instance notices within a second or two
+        if args.unenroll:
+            Identity(central_dir).wipe()
+            print("Disconnected from the central server. The server still lists this honeypot until it is removed there.")
+        if args.enroll:
+            try:
+                state = enroll(central_dir, sys.stdin.read() if args.enroll == "-" else args.enroll, version())
+            except CentralError as e:
+                fatal(e)
+            print(f"Connected to {state['url']} as {state['honeypot_id']}")
+        return None if pid else print("Start Jebakan to begin reporting.") if args.enroll else None
     if args.setup_only:
         return print("Setup complete.")
     if pid:
@@ -372,17 +391,18 @@ def main():
         log.warning("Running as root. An ordinary user is safer: keep high ports and redirect the real ones to them.")
     hub = EventHub(cfg)
     mgr = Manager(cfg, hub)
+    central = Central(cfg, hub, mgr, version(), central_dir)
     console = None
     try:
         for n in names:
             mgr.start(n)
         if not args.no_web:
             try:
-                console = Console(cfg, hub, mgr, version())
+                console = Console(cfg, hub, mgr, version(), central)
                 threading.Thread(target=console.serve_forever, daemon=True).start()
                 log.info("Web console: %s", console.url)
-            except OSError as e:
-                log.error("Web console not started on port %s: %s", c["web"]["port"], e.strerror or e)
+            except (OSError, ValueError) as e:
+                log.error("Web console not started on %s port %s: %s", c["web"]["bind_ip"], c["web"]["port"], getattr(e, "strerror", None) or e)
         if not mgr.active and not console:
             log.error("Nothing started")
             raise SystemExit(1)
@@ -393,6 +413,7 @@ def main():
     finally:
         if console:
             console.shutdown()
+        central.close()
         mgr.stop_all()
         hub.close()
         if os.path.exists(pid_file):

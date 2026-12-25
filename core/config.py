@@ -34,12 +34,15 @@ load/merge/save, and one-click deployment profiles.
 """
 
 import copy
+import fcntl
 import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import socket
+import struct
 import tempfile
 import threading
 
@@ -72,7 +75,7 @@ DEFAULT_CONFIG = {
         "ssh": _svc(2222, [("root", "toor"), ("admin", "password123"), ("user", "123456")],
                     banner="SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.7"),
         "http": _svc(8080, [("admin", "admin123")], server_name="Apache/2.4.52 (Ubuntu)",
-                     webroot="data/http", site_title="Intranet Portal", tracking=True,
+                     webroot="data/http", site_title="Intranet Portal", tracking=True, exploit_decoys=True,
                      vulnerable_pages=["/admin", "/phpmyadmin", "/wordpress/wp-admin", "/wp-login.php"],
                      routes=[]),
         "ftp": _svc(2121, [("anonymous", "*"), ("admin", "admin"), ("ftpuser", "ftppass")],
@@ -150,6 +153,7 @@ SERVICE_SCHEMA = {
     "http": _COMMON + [
         ("server_name", "str", "Server header", ""), ("site_title", "str", "Site title", ""),
         ("tracking", "bool", "Browser fingerprinting and tracked links", ""),
+        ("exploit_decoys", "bool", "Answer known exploits", "Routers, cameras, NAS boxes, PHPUnit, ThinkPHP, PHP-CGI, Apache 2.4.49, Confluence and Spring. Commands run in the fake shell."),
         ("vulnerable_pages", "list", "Login decoy paths", "One path per line."),
         ("routes", "routes", "Custom pages", "Exact-match paths served before anything else."),
     ] + _AUTH,
@@ -326,6 +330,26 @@ def merge(d, u):
     return d
 
 
+def interface_ip(name):
+    """IPv4 address of a network interface. Raises ValueError naming the ones that exist."""
+    names = [n for _, n in socket.if_nameindex()]
+    if name not in names:
+        raise ValueError(f"{name!r} is not an IPv4 address or an interface on this machine. Interfaces: {', '.join(names)}")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            return socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))[20:24])     # SIOCGIFADDR
+        except OSError:
+            raise ValueError(f"Interface {name} has no IPv4 address") from None
+
+
+def bind_address(value):
+    """An address as given, or an interface name turned into its current address."""
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError:
+        return interface_ip(value)
+
+
 class Config:
     """Thread-safe holder for the live configuration and its file."""
 
@@ -402,12 +426,7 @@ class Config:
         with self.lock:
             new = copy.deepcopy(self.data)
             self._apply(new["services"][name], SERVICE_SCHEMA[name], changes)
-            svc = new["services"][name]
-            if name == "ssh" and not svc["banner"].startswith("SSH-2.0-"):
-                raise ValueError("Version banner: must start with SSH-2.0-")
-            if name == "ftp" and not svc["banner"].startswith("220"):
-                raise ValueError("Greeting: must start with 220")
-            self._check_ports(new)
+            self._check(new)
             self._commit(new)
 
     def update_section(self, name, changes):
@@ -416,8 +435,27 @@ class Config:
             self._apply(new[name], SECTION_SCHEMA[name], changes)
             self._commit(new)
 
+    def apply_document(self, doc):
+        """Apply a central server's configuration: all of it, or none if any value is invalid."""
+        with self.lock:
+            new = copy.deepcopy(self.data)
+            for part, schema in (("services", SERVICE_SCHEMA), ("sections", SECTION_SCHEMA)):
+                items = doc.get(part) or {}
+                if not isinstance(items, dict):
+                    raise ValueError(f"{part}: must be an object")
+                for name, changes in items.items():
+                    if name not in schema or not isinstance(changes, dict):
+                        raise ValueError(f"Unknown or malformed {part} entry: {str(name)[:60]}")
+                    self._apply(new["services"][name] if part == "services" else new[name], schema[name], changes)
+            self._check(new)
+            self._commit(new)
+
     @staticmethod
-    def _check_ports(c):
+    def _check(c):
+        if not c["services"]["ssh"]["banner"].startswith("SSH-2.0-"):
+            raise ValueError("Version banner: must start with SSH-2.0-")
+        if not c["services"]["ftp"]["banner"].startswith("220"):
+            raise ValueError("Greeting: must start with 220")
         used = {c["web"]["port"]: "the web console"}
         for n, s in c["services"].items():
             if s["port"] in used:

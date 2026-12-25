@@ -107,6 +107,7 @@ class SSHService(BaseService):
         except (OSError, EOFError):
             pass
         finally:
+            ed.rec.close()
             srv.done(chan)
 
     # commands that read what the client pipes in
@@ -130,13 +131,11 @@ class SSHService(BaseService):
                     pass
                 self.hub.capture(sess, stdin, "stdin", "ssh exec")
             chan.settimeout(self.timeout)
-            out = sh._line(cmd, stdin.decode("latin1")) if stdin else sh.script(cmd)
+            out = sh.batch(cmd, stdin.decode("latin1"))
             if sh.pending:
                 out, sh.code = "sudo: a terminal is required to read the password\n", 1
             chan.sendall(out.encode("latin1", "replace"))
             chan.send_exit_status(sh.code)
-        except Exit:
-            chan.send_exit_status(0)
         except (OSError, EOFError):
             pass
         finally:

@@ -165,7 +165,7 @@ class MySQLConn:
             if not self.udf:
                 return None
             self.sess.command(str(cmd))
-            return self.sh.run(str(cmd), log=False)
+            return self.sh.batch(str(cmd))
         fs = c.fs(self.sess)
         fs.users.setdefault("mysql", 112)
         self.sh = c.shell(self.sess, "mysql")

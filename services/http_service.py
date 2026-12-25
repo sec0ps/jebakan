@@ -43,9 +43,9 @@ import mimetypes
 import os
 import posixpath
 import re
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote
 
-from core.shell import URL, Exit
+from core.shell import URL
 from core.vfs import FSError
 from services.base_service import BaseService, LineReader
 from services.httpbase import BadRequest, read_request, response
@@ -65,6 +65,16 @@ CMD_PARAMS = ("cmd", "c", "exec", "command", "shell", "execute", "do", "run", "x
 BAIT_FILES = {"/.env": "/var/www/html/.env", "/wp-config.php.bak": "/var/www/html/wp-config.php", "/wp-config.php~": "/var/www/html/wp-config.php", "/wp-config.txt": "/var/www/html/wp-config.php",
               "/.aws/credentials": "/root/.aws/credentials", "/backup/backup.sh": "/opt/backup/backup.sh"}
 TOKENED = {"/admin/backup.zip", "/config/database.yml", "/api/keys.json"}
+# (path pattern, where the injected command is). Seen in botnet and scanner traffic against these products.
+IOT = [(re.compile(p, re.I), n) for p, n in (
+    (r"^/shell$", "query"),                                              # MVPower and JAWS DVRs: /shell?cd+/tmp;wget...
+    (r"^/setup\.cgi$", "cmd"), (r"^/cgi-bin/nas_sharing\.cgi$", "system64"),   # Netgear DGN; D-Link NAS (CVE-2024-3273)
+    (r"^/cgi-bin/luci/;stok=", "country"),                               # TP-Link Archer (CVE-2023-1389)
+    (r"^/GponForm/diag_Form", "dest_host"), (r"^/boaform/admin/formPing", "target_addr"), (r"^/boaform/", "any"),
+    (r"^/goform/", "any"), (r"^/HNAP1", "soap"), (r"^/UD/", "body"), (r"^/ctrlt/DeviceUpgrade", "body"), (r"^/picsdesc\.xml", "body"),
+    (r"^/tmUnblock\.cgi", "any"), (r"^/hndUnblock\.cgi", "any"), (r"^/cgi-bin/(?:supervisor|ViewLog|kerbynet|mainfunction|account_mgr)", "any"),
+    (r"^/(?:board|ping|command)\.cgi$|^/command\.php$|^/diag_ping", "any"))]
+INJECT = re.compile(r"(?:\$\(|`|[;|&\n]\s*)\s*([a-z/][^<`]*)", re.I | re.S)
 CSS = "body{font-family:Arial,sans-serif;margin:0;color:#333;background:#f4f5f7}header{background:#24476b;color:#fff;padding:14px 24px}main{max-width:760px;margin:32px auto;background:#fff;padding:24px;border:1px solid #ddd}input,select{padding:7px;margin:4px 0 12px;width:100%;box-sizing:border-box}button{padding:8px 16px;background:#24476b;color:#fff;border:0}.e{color:#b00}pre{background:#111;color:#ddd;padding:12px;overflow:auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:6px;text-align:left}"
 FP = """<script>addEventListener('load',function(){try{var s=screen,n=navigator,c=document.createElement('canvas'),g=c.getContext('webgl'),d={screen:s.width+'x'+s.height+'x'+s.colorDepth,window:innerWidth+'x'+innerHeight,ua:n.userAgent,lang:(n.languages||[]).join(','),platform:n.platform,cores:n.hardwareConcurrency,touch:n.maxTouchPoints,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,webdriver:!!n.webdriver,ref:document.referrer};if(g){var x=g.getExtension('WEBGL_debug_renderer_info');d.gpu=x?g.getParameter(x.UNMASKED_RENDERER_WEBGL):g.getParameter(g.RENDERER)}var t=c.cloneNode().getContext('2d');t.font='14px Arial';t.fillText('Aq~1',2,15);d.canvas=t.canvas.toDataURL().slice(-64);fetch('/assets/metrics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})}catch(e){}})</script>"""
 
@@ -186,6 +196,8 @@ class Visit:
         if p in TOKENED or tok.startswith(self.visitor[:8]) and len(tok) == 16:
             self.sess.log("tracked_link_followed", kind="honeytoken", path=p, token=tok, visitor=self.visitor)
             return self.send(403, s.page_error(403))
+        if self.high and s.sc["exploit_decoys"] and self.product(found):
+            return
         if q.method == "OPTIONS":
             self.extra.append(("Allow", "GET,POST,OPTIONS,HEAD"))
             return self.send(200)
@@ -227,6 +239,82 @@ class Visit:
         if clean in s.sc["vulnerable_pages"] or p in s.sc["vulnerable_pages"] or clean in ("/login", "/login.php", "/admin/index.php", "/admin/login.php", "/phpmyadmin/index.php", "/pma"):
             return self.login(clean)
         self.send(404, s.page_error(404))
+
+    # --- products -----------------------------------------------------------
+    def php(self, code):
+        """Result of the small PHP probes and droppers that arrive in exploit bodies. None if there is nothing to answer."""
+        out, hit = "", False
+        for m in re.finditer(r"\b(?:system|shell_exec|passthru|exec|popen)\s*\(\s*(['\"])(.+?)\1|\bmd5\s*\(\s*(['\"]?)([^'\")]{0,200})\3\s*\)|\b(?:echo|die|print)\s*\(?\s*(['\"])(.*?)\5|\bphpinfo\s*\(", code[:65536], re.S):
+            hit = True
+            if m[2]:
+                out += self.shell(m[2])
+            elif m[4] is not None:
+                out += hashlib.md5(m[4].encode("latin1", "replace")).hexdigest()
+            elif m[6] is not None:
+                out += m[6]
+            else:
+                out += "<h1>PHP Version 7.4.33</h1><table><tr><td>System</td><td>Linux " + html.escape(self.s.config["deception"]["system_info"]["hostname"]) + "</td></tr></table>"
+        return out if hit else None
+
+    def product(self, found):
+        """Answer exploit attempts against specific products. True when a reply was sent."""
+        q, p, body = self.q, self.q.path, self.q.body[:65536].decode("latin1")
+        low = p.lower()
+
+        def reply(name, text, status=200, ctype="text/html; charset=UTF-8"):
+            self.sess.log("product_exploit", kind="attack", product=name, path=p[:500])
+            self.send(status, text or "", ctype)
+            return True
+        # Apache 2.4.49/50 path traversal to a shell (CVE-2021-41773, CVE-2021-42013)
+        if re.search(r"/(?:\.\.|\.%2e|%2e%2e)/.*bin/(?:ba)?sh$", low) and q.method == "POST":
+            return reply("apache-2.4.49", self.shell(re.sub(r"^\s*echo[^;]*;", "", body)), ctype="text/plain")
+        if low.endswith("eval-stdin.php"):
+            return reply("phpunit", self.php(body))
+        args = unquote(q.target.partition("?")[2], "latin1")
+        if "auto_prepend_file" in args and "php://input" in args:
+            return reply("php-cgi", self.php(body))
+        if "invokefunction" in q.target:
+            v = [x for k, x in self.params.items() if k.startswith("vars[1]")]
+            fn = self.params.get("vars[0]", "")
+            if v:
+                return reply("thinkphp", hashlib.md5(v[0].encode("latin1", "replace")).hexdigest() if fn == "md5" else self.shell(v[0]))
+        ognl = re.search(r"exec\(\s*(?:new\s+java\.lang\.String\[\]\s*\{[^}]*?,)?\s*[\"']([^\"']{1,2000})[\"']\s*\}?\s*\)", unquote(q.target, "latin1") + "\n" + "\n".join(q.headers.values()) + "\n" + body)
+        if ognl and ("${" in q.path or "%{" in q.headers.get("content-type", "") or "ognl" in (args + body).lower()):
+            out = self.shell(ognl[1])
+            self.extra.append(("X-Cmd-Response", out.strip().replace("\n", " ")[:2000]))
+            return reply("confluence-struts-ognl", out)
+        if low.startswith("/actuator"):
+            si, b = self.s.config["deception"]["system_info"], self.s.bait
+            docs = {"": {"_links": {n: {"href": f"/actuator/{n}", "templated": False} for n in ("health", "info", "env")}}, "/health": {"status": "UP"}, "/info": {"app": {"name": "portal-api", "version": "2.3.1"}},
+                    "/env": {"activeProfiles": ["prod"], "propertySources": [{"name": "systemProperties", "properties": {"java.version": {"value": "11.0.20"}, "os.version": {"value": si["kernel"]}}},
+                             {"name": "applicationConfig: [classpath:/application-prod.yml]", "properties": {"spring.datasource.url": {"value": "jdbc:mysql://127.0.0.1:3306/portal"}, "spring.datasource.username": {"value": b.db_user}, "spring.datasource.password": {"value": b.db_pass}}}]}}
+            doc = docs.get(low[len("/actuator"):].rstrip("/"))
+            if doc is None:
+                return False
+            if low.startswith("/actuator/env") and self.s.config["deception"]["breadcrumbs"]:
+                self.sess.log("decoy_file_read", kind="honeytoken", file=p)
+            return reply("spring-actuator", json.dumps(doc), ctype="application/vnd.spring-boot.actuator.v3+json")
+        for rx, where in IOT:
+            if not rx.search(p):
+                continue
+            raw = {"query": unquote(args.replace("+", " "), "latin1"), "soap": q.headers.get("soapaction", "") + "\n" + body, "body": html.unescape(body)}.get(where)
+            if where == "system64":
+                try:
+                    raw = base64.b64decode(self.params.get("system", "") + "==").decode("latin1")
+                except (binascii.Error, ValueError):
+                    raw = ""
+            elif where == "cmd":
+                raw = self.params.get("cmd", "") if "syscmd" in self.params.get("todo", "") else ""
+            cmd = raw if where in ("query", "cmd", "system64") else None
+            if cmd is None:
+                for v in ([raw] if raw is not None else [self.params[where]] if where in self.params else list(self.params.values()) + [body]):
+                    m = INJECT.search(html.unescape(v))
+                    if m:
+                        cmd = m[1].strip().rstrip(")&;") if v[m.start():m.start() + 2] == "$(" else m[1]
+                        break
+            if cmd and cmd.strip():
+                return reply("embedded-device", self.shell(cmd.replace("${IFS}", " ").replace("$IFS", " ")), ctype="text/plain")
+        return False
 
     def static(self, p):
         """Operator-provided files. realpath containment: a symlink or .. cannot leave the webroot."""
@@ -305,10 +393,7 @@ class Visit:
         sh.user, sh.home = "www-data", "/var/www"
         sh.cwd = "/var/www/html"
         sh.env.update(USER="www-data", HOME="/var/www")
-        try:
-            return sh.script(cmd)
-        except Exit:
-            return ""
+        return sh.batch(cmd)
 
     def upload(self, name, data):
         name = re.sub(r"[^\w.\- ]", "_", posixpath.basename(name.replace("\\", "/")))[:120] or "upload.bin"

@@ -32,10 +32,11 @@
 Fake shell shared by SSH, Telnet, the Docker API, VNC and HTTP command injection.
 
 It parses enough sh to follow what intruders and loaders really type (quoting, variables,
-pipes, redirects, && || ;, $(...), scripts, busybox) and runs it against the source's
+pipes, redirects, && || ;, $(...), if/for/while/case, functions, scripts, busybox) and runs it against the source's
 in-memory filesystem. It never calls a host command, opens a host file or opens a socket.
 """
 
+import ast
 import base64
 import binascii
 import fnmatch
@@ -47,7 +48,7 @@ import time
 
 from core.vfs import FSError
 
-MAX_OUT, MAX_STEPS = 262144, 400
+MAX_OUT, MAX_STEPS, MAX_SECONDS = 262144, 2000, 30
 URL = re.compile(r"(?:https?|ftp|tftp)://[^\s'\"|;&<>`)]+", re.I)
 FAKE_BIN = "bash sh ls cat cp mv rm mkdir echo chmod chown ps kill uname date grep sed tar gzip login mount ping su busybox".split()
 # commands that work in a medium (read-only) session
@@ -55,8 +56,17 @@ READONLY = set("ls dir cat cd pwd id whoami uname echo hostname ps w who uptime 
                "netstat ss ifconfig ip history clear which file stat printf true false test [ nproc lscpu last busybox enable system shell sh".split())
 
 
-class Exit(Exception):
-    pass
+class Ctl(Exception):
+    """break, continue, return and exit. Carries the output produced before it."""
+
+    def __init__(self, kind, code=0):
+        super().__init__(kind)
+        self.kind, self.code, self.out = kind, code, ""
+
+
+class Exit(Ctl):
+    def __init__(self, code=0):
+        super().__init__("exit", code)
 
 
 class Shell:
@@ -71,65 +81,326 @@ class Shell:
         self.pending = None        # callable(line) -> output, while a command waits for typed input
         self.secret = False        # True while that input should not be echoed
         self.mounts = {}           # container path -> host path, for Docker sessions
+        self.more = ""             # typed lines of an unfinished if/for/while/quote
+        self.unfinished = False    # set by the parser
+        self.funcs, self.args, self.here = {}, [], []
+        self.lines = None          # what read consumes inside a loop fed by a pipe or file
+        self.deadline = time.time() + MAX_SECONDS
 
     # --- front door ---------------------------------------------------------
     def prompt(self):
         if self.pending:
             return ""
+        if self.more:
+            return "> "
         cwd = "~" + self.cwd[len(self.home):] if (self.cwd + "/").startswith(self.home + "/") else self.cwd
         return f"{self.user}@{self.si['hostname'].split('.')[0]}:{cwd}{'#' if self.user == 'root' else '$'} "
 
+    def _begin(self):
+        self.steps, self.depth, self.here, self.deadline = 0, 0, [], time.time() + MAX_SECONDS
+
     def run(self, line, log=True):
-        """Run one line of input. Returns text with \\n newlines. Raises Exit when the session should end."""
+        """Run one line typed at the prompt. Returns text with \\n newlines. Raises Exit when the session should end."""
         if self.pending:
             fn, self.pending, self.secret = self.pending, None, False
-            return fn(line)
-        line = line.strip()
-        if not line:
+            self._begin()
+            out = fn(line)
+            self.sess.output(out)
+            return out
+        if not line.strip() and not self.more:
             return ""
-        if log:
-            self.history.append(line)
+        if log and line.strip():
+            self.history.append(line.strip())
             del self.history[:-500]
-            self.sess.command(line)
-        self.steps, self.depth = 0, 0
-        return self.script(line)[:MAX_OUT]
+            self.sess.command(line.strip())
+        self._begin()
+        text = self.more + line
+        nodes = self.parse(text)
+        if self.unfinished and len(text) < 20000:
+            self.more = text + "\n"
+            return ""
+        self.more = ""
+        try:
+            out = self.execute(nodes)[:MAX_OUT]
+        except Exit as e:
+            self.sess.output(e.out)
+            raise
+        except Ctl as e:
+            out = e.out
+        self.sess.output(out)
+        return out
 
-    def script(self, text):
+    def batch(self, text=None, stdin="", argv=None):
+        """Run a whole script or one argument vector without a prompt. exit ends only the script."""
+        self._begin()
+        try:
+            out = self.command(argv, stdin) if argv else self.script(text, stdin)
+        except Ctl as e:
+            out, self.code = e.out, e.code
+        out = out[:MAX_OUT]
+        self.sess.output(out)
+        return out
+
+    def script(self, text, stdin="", args=None):
+        """Run script text inside the current shell. args become $1, $2 and so on."""
         self.depth += 1
+        saved = self.args
+        if args is not None:
+            self.args = args
         try:
             if self.depth > 8:
                 return "bash: maximum nesting level exceeded\n"
-            out = []
-            for l in self._heredocs(text):
-                if isinstance(l, tuple):
-                    out.append(self._line(l[0], l[1]))
-                elif l.strip() and not l.lstrip().startswith("#"):
-                    out.append(self._line(l))
-                if sum(map(len, out)) > MAX_OUT:
-                    break
-            return "".join(out)
+            return self.execute(self.parse(text), stdin)
         finally:
             self.depth -= 1
+            self.args = saved
 
-    @staticmethod
-    def _heredocs(text):
-        lines, i = text.replace("\r", "").replace("\\\n", "").split("\n"), 0
+    def child(self, text, args=()):
+        """Run a script file as its own process: exit, functions and cd do not leak out."""
+        keep = self.cwd, dict(self.env), dict(self.funcs)
+        try:
+            return self.script(text, args=list(args))
+        except Ctl as e:
+            self.code = e.code
+            return e.out
+        finally:
+            self.cwd, self.env, self.funcs = keep
+
+    # --- grammar ------------------------------------------------------------
+    KEYS = {"if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "{", "}"}
+
+    def _heredocs(self, text):
+        """Move heredoc bodies aside, leaving a marker redirect in their place."""
+        lines, out, i = text.replace("\r", "").replace("\\\n", "").split("\n"), [], 0
         while i < len(lines):
-            m = re.search(r"<<-?\s*(['\"]?)(\w+)\1", lines[i])
-            if m and i + 1 < len(lines):
-                body, j = [], i + 1
-                while j < len(lines) and lines[j].strip() != m[2]:
-                    body.append(lines[j])
-                    j += 1
-                yield lines[i][:m.start()] + lines[i][m.end():], "\n".join(body) + "\n"
-                i = j + 1
-            else:
-                yield lines[i]
+            l = lines[i]
+            m = re.search(r"<<-?\s*(['\"]?)(\w+)\1", l)
+            i += 1
+            if m:
+                body = []
+                while i < len(lines) and lines[i].strip() != m[2]:
+                    body.append(lines[i])
+                    i += 1
+                if i >= len(lines):
+                    self.unfinished = True
                 i += 1
+                self.here.append(("\n".join(body) + "\n" if body else "", bool(m[1])))
+                l = l[:m.start()] + f" <\x01{len(self.here) - 1}\x01 " + l[m.end():]
+            out.append(l)
+        return "\n".join(out)
+
+    def parse(self, text):
+        self.unfinished = False
+        toks, items, i = [], self._split(self._heredocs(text)), 0
+        while i < len(items):
+            op, t = items[i]
+            t = t.strip()
+            i += 1
+            while t:
+                w, _, rest = t.partition(" ") if not t[:1] == "{" else ("{", "", t[1:]) if t[1:2] in ("", " ", "\t") else (t, "", "")
+                w, rest = w.strip(), rest.strip()
+                if w == "case":                       # patterns contain | and ), so work on the raw text
+                    raw, depth = t, 1
+                    while i < len(items) and not re.search(r"\besac\b", raw):
+                        raw += items[i][0] + items[i][1]
+                        i += 1
+                    self.unfinished |= not re.search(r"\besac\b", raw)
+                    body, _, tail = raw.rpartition("esac")
+                    toks.append((op, "case", body or raw, tail))
+                    break
+                f = re.match(r"(?:function\s+([\w.-]+)\s*(?:\(\s*\))?|([\w.-]+)\s*\(\s*\))\s*(.*)$", t, re.S)
+                if f:
+                    toks.append((op, "func", f[1] or f[2], ""))
+                    t = f[3].strip()
+                    continue
+                if w not in self.KEYS:
+                    toks.append((op, "cmd", t, ""))
+                    break
+                if w in ("fi", "done", "}", "for"):
+                    toks.append((op, w, rest, ""))
+                    break
+                toks.append((op, w, "", ""))
+                t, op = rest, ";"
+        nodes, pos = self._block(toks, 0, ())
+        return nodes
+
+    def _block(self, toks, i, stops, depth=0):
+        """Collect nodes until one of the stop keywords. Returns (nodes, index of the stop)."""
+        nodes = []
+        if depth > 20:
+            return nodes, len(toks)
+        while i < len(toks):
+            op, k, text, extra = toks[i]
+            if k in stops:
+                return nodes, i
+            i += 1
+            tail = lambda j: toks[j][2] if j < len(toks) else ""
+            if k == "cmd":
+                nodes.append((op, "cmd", text, ""))
+            elif k == "case":
+                nodes.append((op, "case", text, extra))
+            elif k == "if":
+                arms, other = [], []
+                while True:
+                    cond, i = self._block(toks, i, ("then",), depth + 1)
+                    body, i = self._block(toks, i + 1, ("elif", "else", "fi"), depth + 1)
+                    arms.append((cond, body))
+                    if i < len(toks) and toks[i][1] == "elif":
+                        i += 1
+                        continue
+                    if i < len(toks) and toks[i][1] == "else":
+                        other, i = self._block(toks, i + 1, ("fi",), depth + 1)
+                    break
+                nodes.append((op, "if", (arms, other), tail(i)))
+                i += 1
+            elif k in ("while", "until"):
+                cond, i = self._block(toks, i, ("do",), depth + 1)
+                body, i = self._block(toks, i + 1, ("done",), depth + 1)
+                nodes.append((op, k, (cond, body), tail(i)))
+                i += 1
+            elif k == "for":
+                _, i = self._block(toks, i, ("do",), depth + 1)
+                body, i = self._block(toks, i + 1, ("done",), depth + 1)
+                nodes.append((op, "for", (text, body), tail(i)))
+                i += 1
+            elif k == "{":
+                body, i = self._block(toks, i, ("}",), depth + 1)
+                nodes.append((op, "group", body, tail(i)))
+                i += 1
+            elif k == "func":
+                if i < len(toks) and toks[i][1] == "{":
+                    body, i = self._block(toks, i + 1, ("}",), depth + 1)
+                    nodes.append((op, "func", (text, body), ""))
+                    i += 1
+                else:
+                    self.unfinished |= i >= len(toks)
+            # a stray closing word is ignored
+        if stops:
+            self.unfinished = True
+        return nodes, i
+
+    # --- execution ----------------------------------------------------------
+    def execute(self, nodes, stdin=""):
+        out, pipe, skip = [], None, False
+        for n, (op, kind, data, tail) in enumerate(nodes):
+            nxt = nodes[n + 1][0] if n + 1 < len(nodes) else ";"
+            if op == "|" and skip:
+                continue
+            skip = op == "&&" and bool(self.code) or op == "||" and not self.code
+            if skip:
+                continue
+            self.steps += 1
+            if self.steps > MAX_STEPS or time.time() > self.deadline:
+                break
+            try:
+                res = self._node(kind, data, tail, pipe if op == "|" and pipe is not None else stdin)
+            except Ctl as e:
+                e.out = ("".join(out) + e.out)[:MAX_OUT]
+                raise
+            pipe = None
+            if nxt == "|":
+                pipe = res
+            else:
+                out.append(res)
+                if sum(map(len, out)) > MAX_OUT:
+                    break
+        return "".join(out)[:MAX_OUT]
+
+    def _node(self, kind, data, tail, stdin):
+        if kind == "cmd":
+            return self._simple(data, stdin)
+        if kind == "func":
+            if len(self.funcs) < 100:
+                self.funcs[data[0]] = data[1]
+            self.code = 0
+            return ""
+        _, redirs = self._redirects(tail)
+        stdin, err = self._stdin(redirs, stdin)
+        if err:
+            return err
+        saved = self.lines
+        if stdin and kind in ("while", "until", "for", "group", "if"):
+            self.lines, stdin = stdin.splitlines(), stdin if kind == "group" else ""
+        try:
+            out = getattr(self, "_run_" + {"until": "while"}.get(kind, kind))(data, stdin, kind)
+        except Ctl as e:
+            e.out = self._stdout(redirs, e.out)
+            raise
+        finally:
+            self.lines = saved
+        return self._stdout(redirs, out)
+
+    def _run_group(self, body, stdin, kind):
+        return self.execute(body, stdin)
+
+    def _run_if(self, data, stdin, kind):
+        arms, other = data
+        out = ""
+        for cond, body in arms:
+            out += self.execute(cond)
+            if not self.code:
+                return self._join(out, body)
+        self.code = 0
+        return self._join(out, other)
+
+    def _join(self, out, body):
+        try:
+            return out + self.execute(body)
+        except Ctl as e:
+            e.out = out + e.out
+            raise
+
+    def _loop(self, body, out):
+        """One pass. Returns False when the loop should stop."""
+        try:
+            out.append(self.execute(body))
+        except Ctl as e:
+            out.append(e.out)
+            if e.kind == "break":
+                return False
+            if e.kind != "continue":
+                e.out = "".join(out)
+                raise
+        return self.steps <= MAX_STEPS and time.time() <= self.deadline and sum(map(len, out)) < MAX_OUT
+
+    def _run_while(self, data, stdin, kind):
+        cond, body = data
+        out = []
+        while True:
+            self.steps += 1
+            out.append(self.execute(cond))
+            if bool(self.code) != (kind == "until"):
+                self.code = 0
+                break
+            if not self._loop(body, out):
+                break
+        return "".join(out)
+
+    def _run_for(self, data, stdin, kind):
+        m = re.match(r"(\w+)(?:\s+in\b(.*))?$", data[0].strip(), re.S)
+        if not m:
+            return ""
+        out = []
+        for w in (self._words(m[2]) if m[2] is not None else list(self.args)):
+            self.env[m[1]] = w[:4096]
+            if not self._loop(data[1], out):
+                break
+        return "".join(out)
+
+    def _run_case(self, raw, stdin, kind):
+        m = re.match(r"case\s+(.+?)\s+in\b(.*)$", raw, re.S)
+        if not m:
+            return ""
+        val = self._word(m[1])
+        for clause in m[2].split(";;"):
+            c = re.match(r"\s*\(?([^)]*)\)(.*)$", clause, re.S)
+            if c and any(fnmatch.fnmatchcase(val, self._word(p.strip())) for p in c[1].split("|") if p.count("*") < 6):
+                return self.script(c[2])
+        self.code = 0
+        return ""
 
     # --- parser -------------------------------------------------------------
-    @staticmethod
-    def _split(line):
+    def _split(self, line):
         """Split into (operator, text) on ; && || | & and newlines, respecting quotes and $(...)."""
         parts, cur, op, q, par, i = [], "", ";", "", 0, 0
         while i < len(line):
@@ -147,7 +418,7 @@ class Shell:
             elif c == "\\" and i + 1 < len(line):
                 cur += line[i:i + 2]
                 i += 1
-            elif line.startswith("$(", i) or (c == "(" and par):
+            elif line.startswith("$(", i) or (c == "(" and (par or not cur.strip())):
                 par += 1
                 cur += line[i:i + 2] if c == "$" else c
                 i += c == "$"
@@ -171,44 +442,35 @@ class Shell:
                 cur += c
             i += 1
         parts.append((op, cur))
+        if q or par:
+            self.unfinished = True
         return parts
-
-    def _line(self, line, stdin=""):
-        out, pipe, group = [], None, self._split(line)
-        for n, (op, text) in enumerate(group):
-            nxt = group[n + 1][0] if n + 1 < len(group) else ";"
-            if op == "&&" and self.code or op == "||" and not self.code:
-                continue
-            if not text.strip():
-                continue
-            self.steps += 1
-            if self.steps > MAX_STEPS:
-                break
-            res = self._simple(text, pipe if op == "|" and pipe is not None else stdin)
-            pipe = None
-            if nxt == "|":
-                pipe = res
-            else:
-                out.append(res)
-        return "".join(out)[:MAX_OUT]
 
     def _expand(self, s):
         """Quote removal, variables and command substitution. Returns [(word, was_quoted)]."""
         words, cur, have, quoted, i, q = [], "", False, False, 0, ""
 
         def var(i):
+            if s.startswith("$((", i) and "))" in s[i:]:
+                j = s.index("))", i)
+                return self._arith(s[i + 3:j]), j + 2
             if s.startswith("$(", i):
                 depth, j = 1, i + 2
                 while j < len(s) and depth:
                     depth += {"(": 1, ")": -1}.get(s[j], 0)
                     j += 1
                 return self.script(s[i + 2:j - 1]).rstrip("\n"), j
-            m = re.match(r"\$(?:\{(\w+)[^}]*\}|(\w+)|([?$!#@*]))", s[i:])
+            m = re.match(r"\$(?:\{(\w+|[?$!#@*])(?::?-([^}]*))?[^}]*\}|([1-9]|[A-Za-z_]\w*|0)|([?$!#@*]))", s[i:])
             if not m:
                 return "$", i + 1
-            name = m[1] or m[2] or m[3]
-            val = {"?": str(self.code), "$": "2914", "#": "0", "!": "2951", "0": "-bash"}.get(name)
-            return (val if val is not None else self.env.get(name, "")), i + m.end()
+            name = m[1] or m[3] or m[4]
+            if name.isdigit() and name != "0":
+                val = self.args[int(name[:4]) - 1] if int(name[:4]) <= len(self.args) else ""
+            else:
+                val = {"?": str(self.code), "$": "2914", "#": str(len(self.args)), "!": "2951", "0": "-bash", "@": " ".join(self.args), "*": " ".join(self.args)}.get(name)
+                val = self.env.get(name, "") if val is None else val
+            return (val or m[2] or ""), i + m.end()
+
 
         while i < len(s):
             c = s[i]
@@ -266,6 +528,52 @@ class Shell:
             words.append((cur, quoted))
         return words
 
+    def _arith(self, expr):
+        """$(( )) over whole numbers. Names become their values; anything else is 0."""
+        ops = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b, ast.FloorDiv: lambda a, b: a // b if b else 0,
+               ast.Div: lambda a, b: int(a / b) if b else 0, ast.Mod: lambda a, b: a % b if b else 0}
+
+        def ev(n):
+            if isinstance(n, ast.Constant) and type(n.value) is int:
+                v = n.value
+            elif isinstance(n, ast.Name):
+                x = self.env.get(n.id, "0")
+                v = int(x) if re.fullmatch(r"-?\d{1,18}", x) else 0
+            elif isinstance(n, ast.BinOp) and type(n.op) in ops:
+                v = ops[type(n.op)](ev(n.left), ev(n.right))
+            elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+                v = -ev(n.operand)
+            else:
+                raise ValueError
+            return (v + (1 << 63)) % (1 << 64) - (1 << 63)              # 64-bit wrap, as in bash
+        try:
+            return str(ev(ast.parse(re.sub(r"\$\{?(\w+)\}?", r"\1", expr[:500]).strip(), mode="eval").body))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return "0"
+
+    def _words(self, text):
+        """Expand text to its final word list: variables, braces, globs."""
+        words = []
+        if '"$@"' in text and self.args:                  # stays one word per argument
+            head, _, rest = text.partition('"$@"')
+            return self._words(head) + list(self.args) + self._words(rest)
+        for w, quoted in self._expand(text):
+            if quoted:
+                words.append(w)
+                continue
+            m = re.fullmatch(r"([^{}]*)\{([^{}]*)\}([^{}]*)", w)
+            alts = [w]
+            if m:
+                rng = re.fullmatch(r"(\d{1,6})\.\.(\d{1,6})", m[2])
+                if rng:
+                    lo, hi = int(rng[1]), int(rng[2])
+                    alts = [f"{m[1]}{n}{m[3]}" for n in range(lo, min(hi, lo + 999) + 1)]
+                elif "," in m[2]:
+                    alts = [m[1] + x + m[3] for x in m[2].split(",")[:200]]
+            for x in alts:
+                words += self._glob(x) if any(c in x for c in "*?[") and x not in ("[", "[[") else [x]
+        return words
+
     REDIR = re.compile(r"(?:(?<=\s)|^)?([012]|&)?(>>|>|<)\s*(&[012]|\"[^\"]*\"|'[^']*'|[^\s;|&<>]+)")
 
     def _redirects(self, text):
@@ -294,27 +602,26 @@ class Shell:
             text = text[:a] + " " + text[b:]
         return text, found
 
-    def _simple(self, text, stdin):
-        text = text.strip()
-        if text.startswith("(") and text.endswith(")") or text.startswith("{") and text.endswith("}"):
-            return self._line(text[1:-1], stdin)
-        text, redirs = self._redirects(text)
-        words = []
-        for w, quoted in self._expand(text):
-            words += self._glob(w) if not quoted and any(c in w for c in "*?[") and w != "[" else [w]
-        while words and re.fullmatch(r"\w+=.*", words[0], re.S):
-            k, v = words.pop(0).split("=", 1)
-            if len(self.env) < 200:
-                self.env[k] = v[:4096]
+    def _stdin(self, redirs, stdin):
+        """Input for a command after its < redirects. Returns (text, error)."""
         for _, op, target in redirs:
             if op == "<":
+                if target[:1] == "\x01":
+                    body, literal = self.here[int(target.strip("\x01"))]
+                    # variables expand in an unquoted heredoc; keep the text itself untouched
+                    stdin = body if literal else re.sub(r"(?<!\\)\$\{?([A-Za-z_]\w*)\}?", lambda m: self.env.get(m[1], ""), body)
+                    continue
                 try:
-                    stdin = self.fs.read(self.path(self._word(target))).decode("latin1")
+                    p = self.path(self._word(target))
+                    self._need_read(p)
+                    stdin = self.fs.read(p).decode("latin1")
                 except FSError as e:
                     self.code = 1
-                    return f"bash: {target}: {e}\n"
-        self.code = 0
-        out = self.command(words, stdin) if words else ""
+                    return "", f"bash: {target}: {e}\n"
+        return stdin, ""
+
+    def _stdout(self, redirs, out):
+        """Send output where the > redirects say. Returns what still reaches the terminal."""
         for fd, op, target in redirs:
             if op == "<" or target.startswith("&"):
                 continue
@@ -328,7 +635,7 @@ class Shell:
                 self.sess.log("reverse_shell_attempt", kind="attack", target=t)
                 self.code = 1
                 return f"bash: connect: Connection timed out\nbash: {t}: Connection timed out\n"
-            if self.level != "high":
+            if self.level != "high" and t != "/dev/null":
                 self.code = 1
                 return f"bash: {t}: Read-only file system\n"
             err = self._write(t, out.encode("latin1", "replace"), op == ">>")
@@ -336,6 +643,41 @@ class Shell:
                 return err
             out = ""
         return out
+
+    def _simple(self, text, stdin):
+        text = text.strip()
+        if text.startswith("! "):
+            out = self._simple(text[2:], stdin)
+            self.code = int(not self.code)
+            return out
+        if text.startswith("("):                       # subshell, possibly with redirects after it
+            end, depth = len(text), 0
+            for i, c in enumerate(text):
+                depth += {"(": 1, ")": -1}.get(c, 0)
+                if not depth:
+                    end = i
+                    break
+            _, redirs = self._redirects(text[end + 1:])
+            stdin, err = self._stdin(redirs, stdin)
+            keep = self.cwd, dict(self.env)
+            try:
+                out = err or self.script(text[1:end], stdin)
+            except Ctl as e:
+                out, self.code = e.out, e.code
+            self.cwd, self.env = keep
+            return self._stdout(redirs, out)
+        text, redirs = self._redirects(text)
+        words = self._words(text)
+        while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0], re.S):
+            k, v = words.pop(0).split("=", 1)
+            if len(self.env) < 200:
+                self.env[k] = v[:4096]
+        stdin, err = self._stdin(redirs, stdin)
+        if err:
+            return err
+        if words or "$(" not in text and "`" not in text:
+            self.code = 0                               # x=$(cmd) keeps the status of cmd
+        return self._stdout(redirs, self.command(words, stdin) if words else "")
 
     def _word(self, w):
         x = self._expand(w)
@@ -395,10 +737,20 @@ class Shell:
                     self.code = 127
                     return f"{args[0]}: applet not found\n"
             return self.command(args, stdin) if args else ""
-        if name in ("if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac"):
-            rest = args if name in ("then", "else", "do") else []
-            return self.command(rest, stdin) if rest else ""
-        fn = getattr(self, "do_" + {"[": "test", ".": "source"}.get(base, base.replace("-", "_").replace(".", "_")), None)
+        if name in self.funcs:
+            saved, self.args = self.args, args
+            self.depth += 1
+            try:
+                return self.execute(self.funcs[name], stdin) if self.depth <= 8 else "bash: maximum function nesting level exceeded\n"
+            except Ctl as e:
+                if e.kind != "return":
+                    raise
+                self.code = e.code
+                return e.out
+            finally:
+                self.args = saved
+                self.depth -= 1
+        fn = getattr(self, "do_" + {"[": "test", "[[": "test", ".": "source", ":": "true"}.get(base, base.replace("-", "_").replace(".", "_")), None)
         if self.level != "high" and base not in READONLY:
             self.code = 127
             return f"bash: {name}: command not found\n"
@@ -428,7 +780,7 @@ class Shell:
         self.sess.log("payload_executed", kind="attack", file=p, args=args, sha256=hashlib.sha256(n.data).hexdigest(), size=len(n.data))
         if n.data[:4] == b"\x7fELF" or b"\0" in n.data[:256]:
             return ""
-        return self.script(n.data.decode("latin1"))
+        return self.child(n.data.decode("latin1"), args)
 
     # --- files --------------------------------------------------------------
     @staticmethod
@@ -553,8 +905,9 @@ class Shell:
         return " ".join(str(v[k]) for k in ("l", "w", "c") if k in o or not o) + (" " + files[0] if files else "") + "\n"
 
     def do_sort(self, args, stdin):
-        f = self.opts(args)[1]
-        return "".join(sorted((self._read(f[0]) if f else stdin).splitlines(True)))
+        o, f = self.opts(args)
+        lines = sorted((self._read(f[0]) if f else stdin).splitlines(True), reverse="r" in o, key=lambda l: (self._int(re.match(r"\s*(-?\d*)", l)[1]), l) if "n" in o else l)
+        return "".join(dict.fromkeys(lines) if "u" in o else lines)
 
     def do_uniq(self, args, stdin):
         return "".join(dict.fromkeys(stdin.splitlines(True)))
@@ -875,20 +1228,79 @@ class Shell:
     do_whereis = do_type = do_which
 
     def do_test(self, args, _):
-        a = [x for x in args if x != "]"]
-        ok = bool(a)
-        if len(a) == 2 and a[0].startswith("-"):
-            n = self.fs.exists(self.path(a[1]))
-            ok = {"-z": not a[1], "-n": bool(a[1]), "-d": bool(n and n.type == "d")}.get(a[0], n is not None)
-        elif len(a) == 3:
-            ok = (a[0] == a[2]) == (a[1] in ("=", "==", "-eq"))
+        def one(a):
+            if a[:1] == ["!"]:
+                return not one(a[1:])
+            if len(a) == 2 and a[0].startswith("-"):
+                n = self.fs.exists(self.path(a[1]))
+                tests = {"-z": not a[1], "-n": bool(a[1]), "-d": bool(n and n.type == "d"), "-f": bool(n and n.type == "f"), "-s": bool(n and n.size),
+                         "-x": bool(n and n.mode & 0o111), "-w": bool(n and self.level == "high")}
+                return tests.get(a[0], n is not None)
+            if len(a) == 3:
+                x, op, y = a
+                if op in ("=", "==", "!="):
+                    return (fnmatch.fnmatchcase(x, y) if y.count("*") < 6 else x == y) != (op == "!=")
+                if op == "=~":
+                    return y.strip("^$") in x
+                i, j = self._int(x), self._int(y)
+                return {"-eq": i == j, "-ne": i != j, "-lt": i < j, "-le": i <= j, "-gt": i > j, "-ge": i >= j}.get(op, False)
+            return bool(a and a[0])
+        ok, cur, op = None, [], "-a"
+        for x in [y for y in args if y not in ("]", "]]")] + ["-a"]:
+            if x in ("-a", "-o"):
+                v = one(cur)
+                ok = v if ok is None else (ok and v) if op == "-a" else (ok or v)
+                cur, op = [], x
+            else:
+                cur.append(x)
         self.code = int(not ok)
 
     def do_false(self, a, _):
         self.code = 1
 
+    @staticmethod
+    def _int(v, default=0):
+        return int(v) if re.fullmatch(r"-?\d{1,18}", v or "") else default
+
     def do_exit(self, a, _):
-        raise Exit
+        raise Exit(self._int(a[0]) & 255 if a else self.code)
+
+    def do_break(self, a, _):
+        raise Ctl("break")
+
+    def do_continue(self, a, _):
+        raise Ctl("continue")
+
+    def do_return(self, a, _):
+        raise Ctl("return", self._int(a[0]) & 255 if a else self.code)
+
+    def do_shift(self, a, _):
+        self.args = self.args[max(1, self._int(a[0], 1)) if a else 1:]
+
+    def do_local(self, args, _):
+        return self.do_export(args, _)
+    do_declare = do_typeset = do_readonly = do_local
+
+    def do_read(self, args, stdin):
+        names = [x for x in args if not x.startswith("-")] or ["REPLY"]
+        if self.lines is None:
+            self.lines = stdin.splitlines()
+        if not self.lines:
+            self.code = 1
+            return ""
+        parts = self.lines.pop(0).split(None, len(names) - 1)
+        for i, n in enumerate(names[:20]):
+            self.env[n] = parts[i][:4096] if i < len(parts) else ""
+
+    def do_seq(self, args, _):
+        n = [self._int(x, 1) for x in args if re.fullmatch(r"-?\d+", x)]
+        lo, step, hi = (1, 1, n[0]) if len(n) == 1 else (n[0], 1, n[1]) if len(n) == 2 else n[:3] if len(n) > 2 else (1, 1, 0)
+        return "".join(f"{i}\n" for i in range(lo, hi + (1 if step > 0 else -1), step or 1)[:5000])
+
+    def do_expr(self, args, _):
+        v = self._arith(" ".join(args))
+        self.code = int(v == "0")
+        return v + "\n"
     do_logout = do_quit = do_exit
 
     def do_clear(self, a, _):
@@ -896,7 +1308,7 @@ class Shell:
 
     def do_sleep(self, args, _):
         try:
-            time.sleep(min(float(re.sub(r"[^\d.]", "", args[0]) or 0), 5))
+            time.sleep(max(0, min(float(re.sub(r"[^\d.]", "", args[0]) or 0), 5, self.deadline - time.time())))
         except (IndexError, ValueError):
             pass
 
@@ -907,17 +1319,20 @@ class Shell:
     def do_sh(self, args, stdin):
         if "-c" in args:
             i = args.index("-c")
-            return self.script(args[i + 1]) if i + 1 < len(args) else ""
+            return self.child(args[i + 1], args[i + 3:]) if i + 1 < len(args) else ""
         f = self.opts(args)[1]
         if f:
             body = self._read(f[0])
             self.sess.log("payload_executed", kind="attack", file=self.path(f[0]), size=len(body), sha256=hashlib.sha256(body.encode("latin1")).hexdigest())
-            return self.script(body) if "\0" not in body else ""
+            return self.child(body, f[1:]) if "\0" not in body else ""
         if stdin.strip():
             self.sess.log("piped_script", kind="attack", script=stdin[:4000])
-            return self.script(stdin) if "\0" not in stdin else ""
+            return self.child(stdin) if "\0" not in stdin else ""
         return ""
-    do_bash = do_dash = do_ash = do_source = do_sh
+    do_bash = do_dash = do_ash = do_sh
+
+    def do_source(self, args, _):
+        return self.script(self._read(args[0]), args=args[1:]) if args else ""
 
     def do_eval(self, args, _):
         return self.script(" ".join(args))
@@ -1156,10 +1571,14 @@ class LineEditor:
 
     def __init__(self, shell, send, echo=True):
         self.sh, self.send, self.echo = shell, send, echo
+        self.rec = shell.sess.hub.record(shell.sess)
         self.buf, self.pos, self.esc, self.last_cr = "", None, "", False
 
     def out(self, text):
-        self.send(text.replace("\r\n", "\n").replace("\n", "\r\n").encode("latin1", "replace"))
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        if text:
+            self.rec.write(text)
+        self.send(text.encode("latin1", "replace"))
 
     def _redraw(self, new):
         if self.echo and not self.sh.secret:
@@ -1188,7 +1607,11 @@ class LineEditor:
                 line, self.buf, self.pos = self.buf, "", None
                 if self.echo or self.sh.secret:
                     self.out("\n")
-                self.out(self.sh.run(line))
+                try:
+                    self.out(self.sh.run(line))
+                except Exit as e:
+                    self.out(e.out)
+                    raise
                 self.out(self.sh.prompt())
             elif c in "\x7f\x08":
                 if self.buf:
@@ -1196,7 +1619,7 @@ class LineEditor:
                     if self.echo and not self.sh.secret:
                         self.out("\b \b")
             elif c == "\x03":
-                self.buf, self.sh.pending, self.sh.secret = "", None, False
+                self.buf, self.sh.pending, self.sh.secret, self.sh.more = "", None, False, ""
                 self.out("^C\n" + self.sh.prompt())
             elif c == "\x04":
                 if not self.buf:

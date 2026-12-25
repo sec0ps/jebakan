@@ -40,7 +40,6 @@ import struct
 import time
 import uuid
 
-from core.shell import Exit
 from services.base_service import BaseService, LineReader
 from services.httpbase import BadRequest, read_request, response
 
@@ -114,11 +113,7 @@ class DockerService(BaseService):
         sh = self.shell_for(sess, c)
         argv = [str(a) for a in argv][:100]
         sess.command(" ".join(argv), container=c["name"])
-        try:
-            out = sh.command(argv)
-            return out, sh.code
-        except Exit:
-            return "", 0
+        return sh.batch(argv=argv), sh.code
 
     def info(self, c):
         return {"Id": c["id"], "Names": ["/" + c["name"]], "Image": c["image"], "ImageID": "sha256:" + hashlib.sha256(c["image"].encode()).hexdigest(), "Command": " ".join(c["cmd"]), "Created": int(c["created"]),

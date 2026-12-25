@@ -180,6 +180,8 @@ class Desktop:
                 self.flush()
         except Exit:
             pass
+        finally:
+            self.ed.rec.close()
 
 
 # 8x16 bitmap glyphs for ASCII 32-126, rasterised from DejaVu Sans Mono

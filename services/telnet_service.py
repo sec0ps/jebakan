@@ -70,6 +70,8 @@ class TelnetService(BaseService):
                 ed.feed(io.recv())
         except Exit:
             ed.out("logout\n")
+        finally:
+            ed.rec.close()
 
 
 class TelnetIO:

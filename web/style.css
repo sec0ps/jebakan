@@ -40,7 +40,7 @@ td a.m{white-space:nowrap}td span.m{overflow-wrap:anywhere;white-space:pre-wrap}
 .empty{padding:26px 0;color:var(--dim)}
 .term{background:var(--term);color:var(--termink);padding:14px 16px;border-radius:4px;max-height:70vh;overflow:auto}
 .term div{display:grid;grid-template-columns:74px 1fr;gap:12px;padding:2px 0}.term time{color:#7f9a91}.term span{white-space:pre-wrap;overflow-wrap:anywhere}
-.term .login span{color:#f0b652}.term .bad span{color:#ff8f86}.term .sys span{color:#8fa79f}.term .cmd span::before{content:"$ ";color:#6fd0bb}
+.term .login span{color:#f0b652}.term .bad span{color:#ff8f86}.term .sys span{color:#8fa79f}.term .out span{color:#b9cbc4}pre.term{min-height:320px;white-space:pre-wrap;margin:12px 0}.term .cmd span::before{content:"$ ";color:#6fd0bb}
 .form{background:var(--pane);border:1px solid var(--line);border-radius:4px;padding:20px 22px;max-width:860px}
 .f{display:grid;grid-template-columns:220px 1fr;gap:6px 18px;padding:9px 0;align-items:start}.f>label,.f>.lab{padding-top:7px}.f .help{color:var(--dim);font-size:13px;margin-top:4px}
 .f .chk{padding-top:9px;display:flex;gap:16px;flex-wrap:wrap}.f .chk label{display:flex;gap:7px;align-items:center}
