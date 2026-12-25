@@ -401,7 +401,7 @@ class ConsoleAccess(unittest.TestCase):
         self.assertEqual(a.get(self.url + "config").status_code, 401)
 
     def test_password_replaces_token(self):
-        method = lambda: requests.get(self.url + "login").json()
+        method = lambda: {"method": requests.get(self.url + "login").json()["method"]}
         a, _ = self.sign_in(self.token)
         change = lambda kind, **b: a.post(self.url + "access/" + kind, json=b)
         self.assertEqual(method(), {"method": "token"})

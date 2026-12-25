@@ -142,6 +142,7 @@ class Console(http.server.ThreadingHTTPServer):
         w = cfg.snapshot()["web"]
         self.access = Access(cfg)
         self.sessions, self.fails, self.slock = {}, {}, threading.Lock()
+        self.run = secrets.token_hex(8)                    # changes on every start, so an open page knows to reload itself
         self.tls = None
         ip = bind_address(w["bind_ip"])
         if not ipaddress.ip_address(ip).is_loopback:       # credentials would cross the network
@@ -244,7 +245,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if parts == ["login"] and method == "POST":
                 return self.login(body)
             if parts == ["login"]:                                             # which one the sign-in page should ask for
-                return self.reply(200, {"method": self.server.access.method()})
+                return self.reply(200, {"method": self.server.access.method(), "run": self.server.run})
             tok, srv = self.token(), self.server
             with srv.slock:
                 end, made_with = srv.sessions.get(tok, (0, ""))
