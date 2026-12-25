@@ -42,7 +42,7 @@ sudo python3 install_jebakan.py
 
 ## Web Console
 
-The console is at http://127.0.0.1:8088 and only answers on the local machine until you change it. To open it to your management network, give it the name of the network interface to listen on.
+The console is at http://localhost:8088 by default and only answers on the local machine. Change the port with `--web-port`, for example `python3 jebakan.py --web-port 9000`. To open it to your management network, give it the name of the network interface to listen on.
 
 ```
 python3 jebakan.py --web-bind eth0
