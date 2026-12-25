@@ -22,7 +22,7 @@ cd jebakan
 python3 jebakan.py
 ```
 
-The first run builds a virtual environment in `.venv` and prints the console password once. Nothing is installed system-wide. On Ubuntu, `sudo apt install python3-venv` first if prompted.
+The first run builds a virtual environment in `~/.cache/va-pt/venvs/jebakan` (or under `VA_PT_VENV`) and prints the console password once. Nothing is installed system-wide. On Ubuntu, `sudo apt install python3-venv` first if prompted.
 
 The console is at http://127.0.0.1:8088/. To reach it from another machine (or from Windows when running in WSL mirrored networking), use `python3 jebakan.py --web-bind 0.0.0.0`. It then switches to HTTPS with a self-signed certificate. Only private addresses may connect; change that with `--set web.allow=10.1.2.0/24`.
 

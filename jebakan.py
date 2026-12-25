@@ -34,7 +34,7 @@ Jebakan entry point.
 
     python3 jebakan.py              start the enabled services and the web console
 
-The first run builds a private virtual environment in .venv beside this file and re-executes
+The first run builds a private virtual environment in ~/.cache/va-pt/venvs/jebakan and re-executes
 inside it. Nothing is installed system-wide. Everything above main() uses only the standard library.
 """
 
@@ -54,6 +54,13 @@ import time
 import urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+# Central, user-owned venv location shared with the va-pt tools, kept out of the execution
+# directory and the repo tree. Override the base with VA_PT_VENV.
+VENV_DIR = os.path.join(
+    os.environ.get("VA_PT_VENV") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "va-pt", "venvs"),
+    "jebakan")
 REMOTE_COMMIT_URL = "https://api.github.com/repos/sec0ps/jebakan/commits/main"
 
 
@@ -66,39 +73,46 @@ def fatal(msg):
 # Runtime venv bootstrap
 # =============================================================================
 def ensure_runtime(venv):
-    """Build .venv if needed, keep it in step with requirements*.txt, and re-exec inside it."""
+    """Build the venv if needed, keep it in step with requirements*.txt, and re-exec inside it."""
     if sys.version_info < (3, 9):
         fatal("Python 3.9 or later is required")
+    if os.path.realpath(sys.prefix) == os.path.realpath(venv):
+        return
+    if os.geteuid() == 0:
+        # an interpreter on a path another user can write to is a local privilege-escalation surface
+        p = venv
+        while not os.path.exists(p):
+            p = os.path.dirname(p)
+        if os.stat(p).st_uid != 0:
+            fatal(f"running as root, but {p} belongs to another user. Run without sudo, or set VA_PT_VENV to a root-owned folder")
     reqs = [os.path.join(BASE, f) for f in ("requirements.txt", "requirements-ml.txt")]
     try:
-        want = hashlib.sha256(b"".join(open(r, "rb").read() for r in reqs) + sys.version.encode()).hexdigest()
+        want = [sys.version.replace("\n", " "), hashlib.sha256(b"".join(open(r, "rb").read() for r in reqs)).hexdigest()]
     except OSError as e:
         fatal(e)
-    py, stamp = os.path.join(venv, "bin", "python"), os.path.join(venv, ".jebakan")
+    py, stamp = os.path.join(venv, "bin", "python"), os.path.join(venv, ".va-pt-requirements.sha256")
     try:
         with open(stamp) as f:
-            ready = f.read() == want
+            have = f.read().splitlines()
     except OSError:
-        ready = False
-    inside = os.path.realpath(sys.prefix) == os.path.realpath(venv)
-    if not ready and not inside:
+        have = []
+    if have != want:
         print(f"runtime: preparing {venv} (first run or changed requirements)", file=sys.stderr)
-        r = subprocess.run([sys.executable, "-m", "venv", "--clear", venv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if r.returncode:
-            shutil.rmtree(venv, ignore_errors=True)
-            hint = f"\nOn Ubuntu or Debian: sudo apt install python3-venv" if "ensurepip" in r.stdout else ""
-            fatal(f"could not create the virtual environment:\n{r.stdout.strip()}{hint}")
+        if have[:1] != want[:1]:                 # missing, interrupted, or built by another Python
+            os.makedirs(os.path.dirname(venv), exist_ok=True)
+            r = subprocess.run([sys.executable, "-m", "venv", "--clear", venv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if r.returncode:
+                shutil.rmtree(venv, ignore_errors=True)
+                hint = "\nOn Ubuntu or Debian: sudo apt install python3-venv" if "ensurepip" in r.stdout else ""
+                fatal(f"could not create the virtual environment:\n{r.stdout.strip()}{hint}")
         pip = [py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r"]
         if subprocess.run(pip + [reqs[0]]).returncode:
             fatal("could not install the required packages (see pip's output above)")
         if subprocess.run(pip + [reqs[1]]).returncode:
             print("runtime: scikit-learn did not install; continuing without anomaly detection", file=sys.stderr)
         with open(stamp, "w") as f:
-            f.write(want)
-        with open(os.path.join(venv, ".gitignore"), "w") as f:
-            f.write("*\n")
-    if not inside:
-        os.execv(py, [py, os.path.join(BASE, "jebakan.py")] + sys.argv[1:])
+            f.write("\n".join(want) + "\n")
+    os.execv(py, [py, os.path.join(BASE, "jebakan.py")] + sys.argv[1:])
 
 
 # =============================================================================
@@ -122,7 +136,7 @@ def parse_args():
     p.add_argument("--version", action="store_true", help="print the version (the Git commit) and exit")
     p.add_argument("--setup-only", action="store_true", help="build the virtual environment and configuration, then exit")
     p.add_argument("--no-venv", action="store_true", help="use the current interpreter and its packages")
-    p.add_argument("--venv-dir", default=os.path.join(BASE, ".venv"), help=argparse.SUPPRESS)
+    p.add_argument("--venv-dir", default=VENV_DIR, help=argparse.SUPPRESS)
     p.add_argument("-n", "--no-prompt", action="store_true", help=argparse.SUPPRESS)     # 1.0.x compatibility: there is no prompt now
     return p.parse_args()
 

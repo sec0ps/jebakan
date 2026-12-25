@@ -35,7 +35,7 @@ This script:
 1. Creates a dedicated jebakan user and group
 2. Creates the /opt/jebakan directory
 3. Copies all program files to /opt/jebakan
-4. Builds a private virtual environment there
+4. Builds a virtual environment in /var/cache/jebakan
 """
 
 import os
@@ -56,6 +56,7 @@ logger = logging.getLogger('jebakan-installer')
 
 # Installation directory
 INSTALL_DIR = '/opt/jebakan'
+CACHE_DIR = '/var/cache/jebakan'
 USER_NAME = 'jebakan'
 GROUP_NAME = 'jebakan'
 
@@ -218,7 +219,11 @@ def create_log_directory():
 def install_dependencies():
     """Build the private virtual environment and configuration as the service user"""
     logger.info("Building the virtual environment...")
-    result = subprocess.run(["runuser", "-u", USER_NAME, "--", "python3",
+    # The service user's home is the installation directory, so its cache goes to /var/cache instead
+    os.makedirs(CACHE_DIR, mode=0o750, exist_ok=True)
+    shutil.chown(CACHE_DIR, USER_NAME, GROUP_NAME)
+    result = subprocess.run(["runuser", "-u", USER_NAME, "--", "env", "-u", "VA_PT_VENV", f"HOME={INSTALL_DIR}",
+                             f"XDG_CACHE_HOME={CACHE_DIR}", "python3",
                              os.path.join(INSTALL_DIR, "jebakan.py"), "--setup-only"], cwd=INSTALL_DIR)
     if result.returncode != 0:
         logger.error("Setup failed; see the output above")
@@ -263,6 +268,8 @@ def uninstall_jebakan():
     except Exception as e:
         logger.warning(f"Error reloading systemd: {e}")
     
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+
     # Remove installation directory
     if os.path.exists(INSTALL_DIR):
         try:
@@ -298,6 +305,8 @@ Type=simple
 User=jebakan
 Group=jebakan
 WorkingDirectory=/opt/jebakan
+CacheDirectory=jebakan
+Environment=XDG_CACHE_HOME=/var/cache/jebakan
 ExecStart=/usr/bin/python3 /opt/jebakan/jebakan.py
 Restart=on-failure
 RestartSec=5s

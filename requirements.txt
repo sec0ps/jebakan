@@ -1,4 +1,4 @@
-# Core dependencies (installed into .venv by jebakan.py)
+# Core dependencies (installed into the venv by jebakan.py)
 paramiko>=3.4
 cryptography>=42
 requests>=2.31
