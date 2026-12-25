@@ -97,10 +97,7 @@ DEFAULT_CONFIG = {
     "web": {
         "bind_ip": "127.0.0.1",
         "port": 8088,
-        "allow": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"],
         "session_minutes": 480,
-        "username": "admin",
-        "password_hash": "",
     },
     "logging": {
         "dir": "logs/", "level": "INFO", "console": True,
@@ -386,6 +383,8 @@ class Config:
             c["siem-server"]["enabled"] = True
         c.pop("global_interaction_level", None)
         c.get("analytics", {}).pop("database", None)
+        for k in ("allow", "username", "password_hash"):  # replaced by the access token
+            c.get("web", {}).pop(k, None)
 
     def resolve(self, p):
         return p if os.path.isabs(p) else os.path.join(self.base_dir, p)
@@ -398,7 +397,7 @@ class Config:
         with self.lock:
             d = os.path.dirname(self.path)
             os.makedirs(d, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=d)      # mkstemp is 0600: the file holds API keys and the console hash
+            fd, tmp = tempfile.mkstemp(dir=d)      # mkstemp is 0600: the file holds API keys and passwords
             with os.fdopen(fd, "w") as f:
                 json.dump(self.data, f, indent=4)
             os.replace(tmp, self.path)
@@ -474,7 +473,6 @@ class Config:
     def public(self):
         """Config for the console, with secrets replaced by a set/unset flag."""
         c = self.snapshot()
-        c["web"].pop("password_hash", None)
         c["deception"].pop("seed", None)
         for sec, key in SECRET_KEYS:
             _set(c[sec], key, {"set": bool(_get(c[sec], key))})

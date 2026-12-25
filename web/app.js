@@ -58,11 +58,13 @@ function frame(page, ...body) {
     h("button", {class: "sm", onclick: act(async () => { await api("logout", "POST"); signIn(); })}, "Sign out"));
   app.replaceChildren(h("div", {class: "shell"}, nav, h("main", null, body)));
 }
-function signIn() {
-  clearTimeout(timer); gen++; dirty = false;
-  const u = h("input", {id: "u", autocomplete: "username", value: "admin"}), p = h("input", {id: "p", type: "password", autocomplete: "current-password"}), err = h("p", {class: "hot", role: "alert"});
-  app.replaceChildren(h("form", {class: "signin", onsubmit: async e => { e.preventDefault(); err.textContent = ""; try { await api("login", "POST", {username: u.value, password: p.value}); route(); } catch (x) { err.textContent = x.message; p.select(); } }},
-    h("h1", null, "Jebakan"), h("label", {for: "u"}, "Username"), u, h("label", {for: "p"}, "Password"), p, err, h("button", {class: "pri"}, "Sign in")));
+async function signIn() {
+  clearTimeout(timer); const my = ++gen; dirty = false;
+  const {method} = await api("login").catch(() => ({})); if (my !== gen) return;
+  const word = method === "password" ? "Password" : "Access token";
+  const p = h("input", {id: "p", type: "password", autocomplete: "current-password"}), err = h("p", {class: "hot", role: "alert"});
+  app.replaceChildren(h("form", {class: "signin", onsubmit: async e => { e.preventDefault(); err.textContent = ""; try { await api("login", "POST", {secret: p.value}); route(); } catch (x) { err.textContent = x.message; p.select(); } }},
+    h("h1", null, "Jebakan"), h("label", {for: "p"}, word), p, err, h("button", {class: "pri"}, "Sign in")));
   p.focus();
 }
 async function route() {
@@ -269,7 +271,18 @@ async function deception(p, q, ok) {
 async function settings(p, q, ok) {
   const c = await api("config"); if (!ok()) return;
   const T = [["network", "Network"], ["alerts", "Alerts"], ["siem-server", "SIEM forwarding"], ["fetch", "Payload fetching"], ["storage", "Storage"], ["analytics", "Analytics"], ["central", "Central server"], ["console", "Console"]], s = T.some(t => t[0] === p[0]) ? p[0] : "network", w = c.config.web;
-  const pw = ["Current password", "New password", "New password again"].map((l, i) => h("input", {type: "password", "aria-label": l, autocomplete: i ? "new-password" : "current-password"}));
+  const kind = c.sign_in === "password" ? "password" : "access token", fresh = h("div", {role: "status"});
+  const field = (label, ac) => { const el = h("input", {type: "password", "aria-label": label, autocomplete: ac}); return [el, h("div", {class: "f"}, h("span", {class: "lab"}, label), el)]; };
+  const [cur, curRow] = field("Current " + kind, "current-password"), [n1, n1Row] = field("New password", "new-password"), [n2, n2Row] = field("New password again", "new-password");
+  const usePassword = act(async () => {
+    if (n1.value !== n2.value) throw new Error("The new passwords do not match");
+    await api("access/password", "POST", {secret: cur.value, new: n1.value}); route(); toast("Password set. Sign in with it from now on.");
+  });
+  const useToken = act(async () => {
+    if (!confirm("Create a new access token? Your current " + kind + " stops working and other browsers are signed out.")) return;
+    const r = await api("access/token", "POST", {secret: cur.value}); cur.value = "";
+    fresh.replaceChildren(h("p", null, "New access token ", h("code", null, r.token)), h("p", {class: "dim"}, "Save it now. It is shown once."));
+  });
   const cs = s === "central" ? (await api("state")).central : null; if (!ok()) return;
   const tok = h("textarea", {id: "tok", rows: 4, spellcheck: "false", placeholder: "jebakan1."});
   const central = () => cs.enrolled ? h("div", {class: "form"},
@@ -282,9 +295,9 @@ async function settings(p, q, ok) {
       h("div", {class: "f"}, h("label", {for: "tok"}, "Enrollment token"), h("div", null, tok, h("div", {class: "help"}, "Works once. Only events from now on are sent."))), h("div", {class: "bar"}, h("button", {class: "pri"}, "Connect")));
   const test = ch => h("button", {type: "button", onclick: act(() => api("testalert", "POST", {channel: ch}), "Test alert sent")}, "Test " + ch);
   frame("settings", h("div", {class: "top"}, h("h1", null, "Settings")), h("div", {class: "split"}, h("div", {class: "side"}, T.map(([k, l]) => h("a", {href: "#/settings/" + k, "aria-current": k === s ? "true" : null}, l))),
-    s === "central" ? central() : s === "console" ? h("div", null, h("form", {class: "form", onsubmit: async e => { e.preventDefault(); try { if (pw[1].value !== pw[2].value) throw new Error("The new passwords do not match"); await api("password", "POST", {current: pw[0].value, new: pw[1].value}); pw.forEach(x => x.value = ""); toast("Password changed. Other browsers were signed out."); } catch (x) { toast(x.message, true); } }},
-      pw.map(i => h("div", {class: "f"}, h("span", {class: "lab"}, i.getAttribute("aria-label")), i)), h("div", {class: "bar"}, h("button", {class: "pri"}, "Change password"))),
-      h("p", null, "Version ", h("code", null, c.version), "."), h("p", null, "This console listens on ", h("code", null, w.bind_ip + ":" + w.port), " and accepts connections from ", h("code", null, w.allow.join(", ")), "."), h("p", {class: "dim"}, "Those are set from the command line, so a mistake here cannot lock you out: ", h("code", null, "python3 jebakan.py --set web.allow=10.0.0.0/8")))
+    s === "central" ? central() : s === "console" ? h("div", null, h("div", {class: "form"}, h("p", null, "You sign in with " + (kind === "password" ? "a password." : "an access token. You can use a password instead.")), curRow, n1Row, n2Row,
+        h("div", {class: "bar"}, h("button", {class: "pri", onclick: usePassword}, kind === "password" ? "Change password" : "Use a password"), h("button", {onclick: useToken}, kind === "password" ? "Use an access token instead" : "New access token")), fresh),
+      h("p", null, "Version ", h("code", null, c.version), "."), h("p", null, "This console listens on ", h("code", null, w.bind_ip + ":" + w.port), "."), h("p", {class: "dim"}, "Change that from the command line with ", h("code", null, "--web-bind"), " and ", h("code", null, "--web-port"), "."))
       : form(c.sections[s], c.config[s], v => api("section/" + s, "PUT", v).then(() => { }), s === "network" ? "Saving restarts running services." : s === "alerts" ? "Save before testing." : "", s === "alerts" ? [test("webhook"), test("email")] : null)));
 }
 

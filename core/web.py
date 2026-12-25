@@ -46,6 +46,7 @@ import re
 import secrets
 import socket
 import ssl
+import tempfile
 import threading
 import time
 from http.cookies import CookieError, SimpleCookie
@@ -59,16 +60,56 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 
 
-def hash_password(pw, salt=None):
-    salt = salt or secrets.token_bytes(16)
-    return salt.hex() + "$" + hashlib.scrypt(pw.encode(), salt=salt, n=16384, r=8, p=1).hex()
+class Access:
+    """The one credential for the console: an access token, or a password once the operator sets one.
+    Only a hash is stored, in its own file next to the configuration, so a token made on the command
+    line works at once in a running honeypot."""
 
+    def __init__(self, cfg):
+        self.path = os.path.join(os.path.dirname(cfg.path), "console.access")
 
-def check_password(pw, stored):
-    try:
-        return hmac.compare_digest(hash_password(pw, bytes.fromhex(stored.split("$")[0])), stored)
-    except ValueError:
-        return False
+    def current(self):
+        """'token:<sha256>', 'password:<salt>$<scrypt>', or an empty string."""
+        try:
+            with open(self.path) as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return ""
+
+    def method(self):
+        return self.current().partition(":")[0]
+
+    def _save(self, value):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path))       # mkstemp is 0600
+        with os.fdopen(fd, "w") as f:
+            f.write(value + "\n")
+        os.replace(tmp, self.path)
+
+    @staticmethod
+    def _scrypt(pw, salt):
+        return salt + "$" + hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+
+    def new_token(self):
+        tok = secrets.token_urlsafe(32)
+        self._save("token:" + hashlib.sha256(tok.encode()).hexdigest())
+        return tok
+
+    def set_password(self, pw):
+        if len(pw) < 12:
+            raise ValueError("Use at least 12 characters")
+        self._save("password:" + self._scrypt(pw, secrets.token_hex(16)))
+
+    def check(self, secret):
+        """The stored value if the secret matches it, otherwise an empty string."""
+        stored = self.current()
+        method, _, want = stored.partition(":")
+        if method == "token":
+            got = hashlib.sha256(secret.strip().encode()).hexdigest()
+        elif method == "password":
+            got = self._scrypt(secret, want.partition("$")[0])
+        else:
+            return ""
+        return stored if hmac.compare_digest(got, want) else ""
 
 
 class Problem(Exception):
@@ -84,7 +125,7 @@ class Console(http.server.ThreadingHTTPServer):
     def __init__(self, cfg, hub, manager, version, central):
         self.cfg, self.hub, self.mgr, self.version, self.central = cfg, hub, manager, version, central
         w = cfg.snapshot()["web"]
-        self.allow = [ipaddress.ip_network(n, strict=False) for n in w["allow"]]
+        self.access = Access(cfg)
         self.sessions, self.fails, self.slock = {}, {}, threading.Lock()
         self.tls = None
         ip = bind_address(w["bind_ip"])
@@ -97,11 +138,6 @@ class Console(http.server.ThreadingHTTPServer):
             self.tls.load_cert_chain(certificate(d, "jebakan-console"))
         super().__init__((ip, w["port"]), Handler)
         self.url = f"{'https' if self.tls else 'http'}://{ip if ip != '0.0.0.0' else '<this host>'}:{w['port']}/"
-
-    def verify_request(self, request, addr):
-        """Addresses outside web.allow are dropped before a byte is exchanged. This machine is always allowed."""
-        ip = ipaddress.ip_address(addr[0])
-        return ip.is_loopback or any(ip in n for n in self.allow)
 
     def finish_request(self, request, addr):
         request.settimeout(30)
@@ -192,10 +228,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             parts = u.path[5:].split("/")
             if parts == ["login"] and method == "POST":
                 return self.login(body)
+            if parts == ["login"]:                                             # which one the sign-in page should ask for
+                return self.reply(200, {"method": self.server.access.method()})
             tok, srv = self.token(), self.server
             with srv.slock:
-                ok = srv.sessions.get(tok, 0) > time.time()
-            if not ok:
+                end, made_with = srv.sessions.get(tok, (0, ""))
+            if end <= time.time() or made_with != srv.access.current():       # a new token or password ends the old sessions
                 raise Problem(401, "Sign in required")
             fn = getattr(self, f"{method.lower()}_{re.sub('[^a-z]', '', parts[0])}", None)
             if not fn:
@@ -215,23 +253,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(500, {"error": "Internal error. Details are in the honeypot log."})
 
     # --- sign-in ------------------------------------------------------------
-    def login(self, b):
-        s, ip, w = self.server, self.client_address[0], self.server.cfg.snapshot()["web"]
+    def verify(self, b):
+        """Check the credential in a request, slowing down repeated guesses from one source."""
+        s, ip = self.server, self.client_address[0]
         with s.slock:
             n, until = s.fails.get(ip, (0, 0))
             if until > time.time():
                 raise Problem(429, f"Too many attempts. Try again in {int(until - time.time()) + 1} seconds.")
             n = 0 if until else n                                                # an expired lockout starts a fresh count
             s.fails[ip] = (n + 1, time.time() + 60 if n + 1 >= 5 else 0)       # counted before checking, so parallel guesses do not slip by
-        good = check_password(str(b.get("password", "")), w["password_hash"])
-        if not (good and hmac.compare_digest(str(b.get("username", "")).encode(), w["username"].encode())):
+        good = s.access.check(str(b.get("secret", "")))
+        if not good:
             log.warning("Failed console sign-in from %s", ip)
-            raise Problem(401, "Wrong username or password")
-        tok = secrets.token_urlsafe(32)
+            raise Problem(403 if self.path != "/api/login" else 401, "That password is wrong" if s.access.method() == "password" else "That access token is not valid")
         with s.slock:
             s.fails.pop(ip, None)
-            s.sessions = {k: v for k, v in s.sessions.items() if v > time.time()}
-            s.sessions[tok] = time.time() + w["session_minutes"] * 60
+        return good
+
+    def login(self, b):
+        s, w = self.server, self.server.cfg.snapshot()["web"]
+        good = self.verify(b)
+        tok = secrets.token_urlsafe(32)
+        with s.slock:
+            s.sessions = {k: v for k, v in s.sessions.items() if v[0] > time.time()}
+            s.sessions[tok] = (time.time() + w["session_minutes"] * 60, good)
         self.reply(200, {"ok": True}, headers=[("Set-Cookie", f"jbk={tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age={w['session_minutes'] * 60}" + ("; Secure" if s.tls else ""))])
 
     def post_logout(self, p, b):
@@ -239,19 +284,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.sessions.pop(self.token(), None)
         return {"ok": True}
 
-    def post_password(self, p, b):
-        c, new = self.server.cfg, str(b.get("new", ""))
-        if not check_password(str(b.get("current", "")), c.snapshot()["web"]["password_hash"]):
-            raise Problem(400, "Current password is wrong")
-        if len(new) < 12:
-            raise Problem(400, "Use at least 12 characters")
-        with c.lock:
-            c.data["web"]["password_hash"] = hash_password(new)
-            c.save()
-        with self.server.slock:                    # sign every other browser out
+    def post_access(self, p, b):
+        """Switch to a password, or to a new access token. Every other browser is signed out."""
+        s, reply = self.server, {"ok": True}
+        self.verify(b)
+        if p == ["password"]:
+            s.access.set_password(str(b.get("new", "")))
+        elif p == ["token"]:
+            reply = {"token": s.access.new_token()}
+        else:
+            raise Problem(404, "Not found")
+        with s.slock:
             t = self.token()
-            self.server.sessions = {t: self.server.sessions[t]}
-        return {"ok": True}
+            s.sessions = {t: (s.sessions[t][0], s.access.current())} if t in s.sessions else {}
+        self.audit("console_sign_in_changed", method=p[0])
+        return reply
 
     # --- reading ------------------------------------------------------------
     def rows(self, sql, args=()):
@@ -375,7 +422,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return {"alerts": self.rows("SELECT * FROM alerts ORDER BY id DESC LIMIT 200")}
 
     def get_config(self, p, b):
-        return {"version": self.server.version, "config": self.server.cfg.public(), "services": SERVICE_SCHEMA, "sections": SECTION_SCHEMA, "profiles": [{"id": k, "label": v["label"], "about": v["about"], "on": v["on"]} for k, v in PROFILES.items()]}
+        return {"version": self.server.version, "sign_in": self.server.access.method(), "config": self.server.cfg.public(), "services": SERVICE_SCHEMA, "sections": SECTION_SCHEMA, "profiles": [{"id": k, "label": v["label"], "about": v["about"], "on": v["on"]} for k, v in PROFILES.items()]}
 
     # --- changing -----------------------------------------------------------
     def audit(self, action, **d):

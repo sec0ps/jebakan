@@ -30,7 +30,7 @@
    python3 jebakan.py
    ```
 
-The first run builds a virtual environment in `~/.cache/va-pt/venvs/jebakan`, creates the configuration and prints the console password. The password is only shown once, so save it. If Ubuntu reports that the venv module is missing, install it with `sudo apt install python3-venv` and run Jebakan again.
+The first run builds a virtual environment in `~/.cache/va-pt/venvs/jebakan`, creates the configuration and prints the console access token. The token is only shown once, so save it. If Ubuntu reports that the venv module is missing, install it with `sudo apt install python3-venv` and run Jebakan again.
 
 ### Installing as a Service
 
@@ -50,7 +50,11 @@ python3 jebakan.py --web-bind eth0
 
 Jebakan saves the interface name and looks up its address each time it starts, so the console follows the interface if DHCP (Dynamic Host Configuration Protocol) gives it a new address. An IP address also works, and `0.0.0.0` listens on every interface. The console uses HTTPS with a self-signed certificate whenever it listens on anything other than the local machine, so your browser will show a warning the first time.
 
-The console only accepts connections from private addresses by default. Set your own list with `--set web.allow=10.1.2.0/24`. Keep the console off the interface that faces the internet.
+You sign in with the access token that Jebakan printed on its first run. If you would rather use a password, set one under Settings and then Console. The password then replaces the token.
+
+If you lose the token or forget the password, run `python3 jebakan.py --new-token`. It prints a new token that works right away. The old token or password stops working and every browser that was signed in is signed out.
+
+Keep the console off the interface that faces the internet. Its sign-in page shows that the machine is a honeypot.
 
 ## Command Line
 
@@ -65,7 +69,7 @@ The console only accepts connections from private addresses by default. Set your
 | `--web-bind eth0` | Set the interface or address the console listens on |
 | `--web-port 9000` | Set the console port |
 | `--no-web` | Run without the console |
-| `--reset-password` | Create a new console password |
+| `--new-token` | Create a new console access token. It replaces the old token or password |
 | `--enroll TOKEN` | Connect to a central server |
 | `--unenroll` | Disconnect from the central server |
 | `--update` | Update from GitHub. It stops if you have changed any of the program files |

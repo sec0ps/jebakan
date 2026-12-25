@@ -43,6 +43,8 @@ import threading
 import time
 import unittest
 
+import requests
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tests")]
 
@@ -52,6 +54,7 @@ from core.events import EventHub                                       # noqa: E
 from core.fetch import Refused, next_stage, public_ip                  # noqa: E402
 from core.manager import Manager                                       # noqa: E402
 from core.shell import Shell                                           # noqa: E402
+from core.web import Access, Console                                  # noqa: E402
 from mock_central import MockCentral                                   # noqa: E402
 
 
@@ -147,6 +150,66 @@ class Settings(unittest.TestCase):
         self.assertEqual(bind_address("192.0.2.4"), "192.0.2.4")
         with self.assertRaises(ValueError):
             bind_address("nope0")
+
+
+class ConsoleAccess(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        cfg = Config(os.path.join(d, "config", "honeypot.json"), d)
+        cfg.data["web"]["port"] = 0
+        self.token = Access(cfg).new_token()
+        self.cfg = cfg
+        self.hub = EventHub(cfg)
+        self.console = Console(cfg, self.hub, None, "test", None)
+        threading.Thread(target=self.console.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.console.socket.getsockname()[1]}/api/"
+
+    def tearDown(self):
+        self.console.shutdown()
+        self.console.server_close()
+        self.hub.close()
+        self.tmp.cleanup()
+
+    def sign_in(self, token):
+        s = requests.Session()
+        s.headers["X-Jebakan"] = "1"
+        return s, s.post(self.url + "login", json={"secret": token}).status_code
+
+    def test_token(self):
+        self.assertEqual(requests.get(self.url + "config").status_code, 401)
+        for bad in ("", "x", self.token[:-1], self.token + "x"):
+            self.assertEqual(self.sign_in(bad)[1], 401)
+        a, status = self.sign_in(self.token)
+        self.assertEqual((status, a.get(self.url + "config").status_code), (200, 200))
+        with open(os.path.join(self.tmp.name, "config", "console.access")) as f:
+            self.assertNotIn(self.token, f.read())
+
+        # replaced in the console: that browser stays, the others go
+        b, _ = self.sign_in(self.token)
+        new = a.post(self.url + "access/token", json={"secret": self.token}).json()["token"]
+        self.assertEqual((a.get(self.url + "config").status_code, b.get(self.url + "config").status_code), (200, 401))
+        self.assertEqual((self.sign_in(self.token)[1], self.sign_in(new)[1]), (401, 200))
+
+        # replaced on the command line: everyone goes, without a restart
+        Access(self.cfg).new_token()
+        self.assertEqual(a.get(self.url + "config").status_code, 401)
+
+    def test_password_replaces_token(self):
+        method = lambda: requests.get(self.url + "login").json()
+        a, _ = self.sign_in(self.token)
+        change = lambda kind, **b: a.post(self.url + "access/" + kind, json=b)
+        self.assertEqual(method(), {"method": "token"})
+        self.assertEqual(change("password", secret="wrong", new="a long password").status_code, 403)
+        self.assertEqual(change("password", secret=self.token, new="short").status_code, 400)
+        self.assertEqual(change("password", secret=self.token, new="a long password").status_code, 200)
+        self.assertEqual(method(), {"method": "password"})
+        self.assertEqual((self.sign_in(self.token)[1], self.sign_in("a long password")[1]), (401, 200))
+        tok = Access(self.cfg).new_token()                 # forgotten password: back to a token from the command line
+        self.assertEqual((self.sign_in("a long password")[1], self.sign_in(tok)[1]), (401, 200))
+
+    def test_guessing_is_slowed(self):
+        self.assertEqual([self.sign_in("x")[1] for _ in range(6)], [401] * 5 + [429])
 
 
 class CentralServer(unittest.TestCase):

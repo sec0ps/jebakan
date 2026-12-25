@@ -133,7 +133,7 @@ def parse_args():
     p.add_argument("--enroll", metavar="TOKEN", help="connect this honeypot to a central server (- reads the token from standard input)")
     p.add_argument("--unenroll", action="store_true", help="disconnect from the central server")
     p.add_argument("--no-web", action="store_true", help="run without the web console")
-    p.add_argument("--reset-password", action="store_true", help="generate a new console password")
+    p.add_argument("--new-token", action="store_true", help="create a new console access token. It replaces the old token, or the password if one was set")
     p.add_argument("--update", action="store_true", help="update from GitHub (fast-forward only, refuses if there are local changes)")
     p.add_argument("--version", action="store_true", help="print the version (the Git commit) and exit")
     p.add_argument("--setup-only", action="store_true", help="build the virtual environment and configuration, then exit")
@@ -258,15 +258,12 @@ def set_values(cfg, args):
             if parts[0] == "services" and len(parts) == 3 and parts[1] in SERVICE_SCHEMA:
                 typ = {k: t for k, t, _, _ in SERVICE_SCHEMA[parts[1]]}.get(parts[2], "")
                 cfg.update_service(parts[1], {parts[2]: raw if typ in ("str", "level") or typ.startswith("choice") else val})
-            elif parts[0] == "web" and len(parts) == 2 and parts[1] in ("bind_ip", "port", "allow", "username", "session_minutes"):
-                if parts[1] == "allow":
-                    import ipaddress
-                    val = [str(ipaddress.ip_network(x.strip(), strict=False)) for x in (val if isinstance(val, list) else raw.split(","))]
-                elif parts[1] == "bind_ip":
+            elif parts[0] == "web" and len(parts) == 2 and parts[1] in ("bind_ip", "port", "session_minutes"):
+                if parts[1] == "bind_ip":
                     val = raw.strip()
                     bind_address(val)
                 else:
-                    val = validate({"port": "port", "session_minutes": "int:5:10080"}.get(parts[1], "str"), raw, key)
+                    val = validate({"port": "port", "session_minutes": "int:5:10080"}[parts[1]], raw, key)
                 cfg.data["web"][parts[1]] = val
                 cfg.save()
             elif parts[0] in SECTION_SCHEMA and len(parts) > 1:
@@ -307,7 +304,7 @@ def main():
     from core.events import EventHub, SafeFormatter
     from core.manager import Manager
     from core.central import Central, CentralError, Identity, enroll
-    from core.web import Console, hash_password
+    from core.web import Access, Console
 
     os.umask(0o077)
     cfg = Config(os.path.abspath(args.config), BASE)
@@ -328,13 +325,12 @@ def main():
                 return
             time.sleep(0.1)
         fatal(f"PID {pid} is still shutting down")
-    if args.reset_password or not cfg.data["web"]["password_hash"]:
-        pw = secrets.token_urlsafe(12)
-        cfg.data["web"]["password_hash"] = hash_password(pw)
-        cfg.save()
-        print(f"\nConsole sign-in: {cfg.data['web']['username']} / {pw}\nThis is shown once. Change it under Settings, or run --reset-password.\n")
-        if args.reset_password:
-            return print("Restart Jebakan if it is running.") if pid else None
+    access = Access(cfg)
+    if args.new_token or not access.current():
+        os.makedirs(conf_dir, exist_ok=True)
+        print(f"\nConsole access token: {access.new_token()}\nThis is shown once. Run --new-token to replace it.\n")
+        if args.new_token:
+            return None
     set_values(cfg, args)
     c = cfg.snapshot()
     for d in (conf_dir, cfg.resolve(c["logging"]["dir"]), os.path.dirname(cfg.resolve(c["storage"]["db_path"]))):
