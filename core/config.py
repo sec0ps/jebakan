@@ -93,6 +93,12 @@ DEFAULT_CONFIG = {
         "redis": _svc(6379, server_version="5.0.7", require_auth=False, password="redis123"),
         "elasticsearch": _svc(9200, server_version="6.8.0", cluster_name="prod-logging"),
         "docker": _svc(2375, api_version="1.41", docker_version="20.10.7"),
+        # off until chosen: a host that answers on every port at once does not look real
+        "smb": _svc(4445, [("Administrator", "Password1"), ("admin", "admin")], enabled=False, server_name="", domain="CORP",
+                    shares=["Shared"], guest_access=True, ms17_010=True),
+        "adb": _svc(5555, enabled=False, model="TX3 mini", device="rk3229_box", android_version="7.1.2"),
+        "ollama": _svc(11434, enabled=False, server_version="0.6.5", models=["llama3.1:8b", "qwen2.5-coder:7b", "deepseek-r1:14b", "nomic-embed-text:latest"]),
+        "mcp": _svc(8000, enabled=False, server_label="portal-ops"),
     },
     "web": {
         "bind_ip": "127.0.0.1",
@@ -164,6 +170,12 @@ SERVICE_SCHEMA = {
                         ("password", "str", "Accepted password", "")],
     "elasticsearch": _COMMON + [("server_version", "str", "Version", ""), ("cluster_name", "str", "Cluster name", "")],
     "docker": _COMMON + [("api_version", "str", "API version", ""), ("docker_version", "str", "Engine version", "")],
+    "smb": _COMMON + [("server_name", "str", "Computer name", ""), ("domain", "str", "Domain", ""), ("shares", "list", "File shares", "One per line. ADMIN$, C$ and IPC$ are always there."),
+                      ("guest_access", "bool", "Let guests open the file shares", "ADMIN$ and C$ still need an accepted login."),
+                      ("ms17_010", "bool", "Look vulnerable to EternalBlue", "Worms then send their payload, which is captured. Nothing is run.")] + _AUTH,
+    "adb": _COMMON + [("model", "str", "Device model", ""), ("device", "host", "Device name", "Shown in the shell prompt."), ("android_version", "str", "Android version", "")],
+    "ollama": _COMMON + [("server_version", "str", "Version", ""), ("models", "list", "Models", "One per line, for example llama3.1:8b. Replies are canned. No model runs.")],
+    "mcp": _COMMON + [("server_label", "str", "Server name", "Sent to clients when they connect.")],
 }
 SECTION_SCHEMA = {
     "network": [
@@ -310,6 +322,8 @@ def random_hostname(style="linux"):
         return pick((f"{site.upper()}-{role}{n:02}", f"{role}-PRD-{n:02}", f"SRV-{role}{n:02}", f"{site.upper()}{role}{n:02}"))
     if style == "iot":
         return pick(("dvr", "nvr", "ipcam", "gw", "router")) + pick(("", "-")) + secrets.token_hex(2)
+    if style == "ai":
+        return pick(("gpu", "llm", "ml", "ai", "inference")) + pick(("-", "-prod-", "-dev-", "")) + f"{n:02}"
     role = pick(("db", "redis", "search", "cache", "etl", "docker", "logs") if style == "data" else ("web", "app", "portal", "intranet", "api", "crm", "files", "wiki", "cms", "shop"))
     return pick((f"{role}-{pick(('prod', 'prd', 'live'))}-{n:02}", f"{site}-{role}-{n:02}", f"{site}{role}{n:02}", f"{role}{n:02}", f"{role}-{n:02}-{site}"))
 
@@ -326,6 +340,16 @@ PROFILES = {
         "on": ["ssh", "mysql", "redis", "elasticsearch", "docker"],
         "names": "data", "set": {"deception": {"system_info": {"os": "Ubuntu 20.04.6 LTS", "kernel": "5.4.0-182-generic", "arch": "x86_64"}},
                 "services": {"ssh": {"banner": "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.11"}, "redis": {"require_auth": False}}}},
+    "windows-files": {"label": "Windows file server", "about": "SMB and RDP. Looks like an unpatched 2008 R2 box, which is what worms and ransomware crews look for.",
+        "on": ["smb", "rdp"],
+        "names": "windows", "set": {"services": {"rdp": {"os_version": "6.1.7601"}}}},
+    "ai-server": {"label": "AI server", "about": "Ollama and an MCP tool server next to SSH.",
+        "on": ["ssh", "ollama", "mcp"],
+        "names": "ai", "set": {"deception": {"system_info": {"os": "Ubuntu 22.04.4 LTS", "kernel": "5.15.0-105-generic", "arch": "x86_64"}},
+                "services": {"ssh": {"banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.7"}}}},
+    "android": {"label": "Android TV box", "about": "Open ADB port and nothing else. Aimed at Android botnets.",
+        "on": ["adb"],
+        "names": "iot", "set": {}},
     "iot": {"label": "IoT device", "about": "Telnet, HTTP and VNC on a small ARM box. Aimed at botnet loaders.",
         "on": ["telnet", "http", "vnc"],
         "names": "iot", "set": {"deception": {"system_info": {"os": "Linux (BusyBox v1.19.4)", "kernel": "3.10.14", "arch": "armv7l"}},
@@ -396,6 +420,9 @@ class Config:
             if known:
                 self._rename(self.data, random_hostname())
             existed = False
+        if not self.data["services"]["smb"]["server_name"]:                  # one Windows machine behind RDP and SMB
+            self.data["services"]["smb"]["server_name"] = self.data["services"]["rdp"]["server_name"]
+            existed = False
         if not existed:
             self.save()
 
@@ -404,7 +431,7 @@ class Config:
         """Change the fake host's name everywhere it is shown."""
         si, svc = c["deception"]["system_info"], c["services"]
         was, si["hostname"] = si["hostname"], name
-        for service, key in (("vnc", "desktop_name"), ("telnet", "banner"), ("rdp", "server_name"), ("mssql", "server_name")):
+        for service, key in (("vnc", "desktop_name"), ("telnet", "banner"), ("rdp", "server_name"), ("mssql", "server_name"), ("smb", "server_name")):
             v = svc[service][key]
             if v == was or v.startswith((was + ":", was + " ")):
                 svc[service][key] = name + v[len(was):]
@@ -517,7 +544,7 @@ class Config:
             if new["deception"]["name_from"] != "operator":                  # a name the operator chose stays
                 self._rename(new, random_hostname(style))
             if style == "windows":
-                svc["rdp"]["server_name"] = svc["mssql"]["server_name"] = si["hostname"]
+                svc["rdp"]["server_name"] = svc["mssql"]["server_name"] = svc["smb"]["server_name"] = si["hostname"]
             if style == "iot":
                 svc["telnet"]["banner"], svc["vnc"]["desktop_name"] = si["hostname"] + " login service", si["hostname"]
             for n, s in new["services"].items():

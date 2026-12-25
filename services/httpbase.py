@@ -29,7 +29,7 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-Small HTTP/1.x reader and response builder shared by the HTTP, Docker and Elasticsearch services.
+Small HTTP/1.x reader and response builder shared by the HTTP, Docker, Elasticsearch, Ollama and MCP services.
 """
 
 import email.utils
@@ -37,7 +37,7 @@ import json
 import re
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-REASON = {200: "OK", 201: "Created", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized",
+REASON = {200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified", 400: "Bad Request", 401: "Unauthorized",
           403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error", 501: "Not Implemented", 503: "Service Unavailable"}
 
 

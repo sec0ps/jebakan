@@ -41,7 +41,7 @@ from core.vfs import VFSStore
 log = logging.getLogger("honeypot.manager")
 CLASSES = {"ssh": "SSHService", "http": "HTTPService", "ftp": "FTPService", "telnet": "TelnetService", "mysql": "MySQLService",
            "mssql": "MSSQLService", "rdp": "RDPService", "vnc": "VNCService", "redis": "RedisService",
-           "elasticsearch": "ElasticsearchService", "docker": "DockerService"}
+           "elasticsearch": "ElasticsearchService", "docker": "DockerService", "smb": "SMBService", "adb": "ADBService", "ollama": "OllamaService", "mcp": "MCPService"}
 
 
 class Manager:

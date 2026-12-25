@@ -78,7 +78,6 @@ INDICATORS = ("wget", "curl", "chmod", "base64", "eval", "/bin/sh", "nc ", "ncat
               "authorized_keys", "xmrig", "stratum+tcp", "xp_cmdshell", "powershell", "certutil", "iptables", "nohup", "history -c")
 QUIET = ("system", "output")          # kinds that are not attacker actions
 KIND_RISK = {"honeytoken": 0.9, "payload": 0.7, "attack": 0.5, "login": 0.4, "command": 0.2, "auth": 0.1}
-FEATURES = 9
 
 
 def clean(s):

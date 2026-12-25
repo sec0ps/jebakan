@@ -35,8 +35,13 @@ Standalone tests. Run with the virtual environment's Python:
 """
 
 import copy
+import hashlib
+import hmac
 import json
 import os
+import random
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -56,6 +61,8 @@ from core.fetch import Refused, next_stage, public_ip                  # noqa: E
 from core.manager import Manager                                       # noqa: E402
 from core.shell import Shell                                           # noqa: E402
 from core.web import Access, Console                                  # noqa: E402
+from services import ntlm                                             # noqa: E402
+from services.base_service import BaseService                         # noqa: E402
 from mock_central import MockCentral                                   # noqa: E402
 
 
@@ -213,6 +220,141 @@ class HoneypotName(unittest.TestCase):
             with open(path, "w") as f:
                 json.dump({"deception": {"system_info": {"hostname": saved}}}, f)
             self.assertEqual(self.name(self.load(saved)) == saved, kept)
+
+
+class NewServices(unittest.TestCase):
+    """SMB, ADB, Ollama and MCP over real sockets, with small hand-written clients."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = cls.tmp.name
+        cls.cfg = Config(os.path.join(d, "config", "honeypot.json"), d)
+        cls.cfg.data["network"]["bind_ip"] = "127.0.0.1"
+        cls.cfg.data["fetch"]["enabled"] = False
+        cls.hub = EventHub(cls.cfg)
+        cls.mgr = Manager(cls.cfg, cls.hub)
+        cls.port = {}
+        for n in ("smb", "adb", "ollama", "mcp"):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                cls.port[n] = cls.cfg.data["services"][n]["port"] = s.getsockname()[1]
+            assert cls.mgr.start(n), cls.mgr.errors
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mgr.stop_all()
+        cls.hub.close()
+        cls.tmp.cleanup()
+
+    def connect(self, name):
+        s = socket.create_connection(("127.0.0.1", self.port[name]), 10)
+        self.addCleanup(s.close)
+        return s
+
+    def captured(self, data):
+        return until(lambda: os.path.exists(os.path.join(self.hub.capture_dir, hashlib.sha256(data).hexdigest())), 5)
+
+    def test_off_by_default(self):
+        fresh = Config(os.path.join(self.tmp.name, "x", "honeypot.json"), self.tmp.name).data["services"]
+        self.assertFalse(any(fresh[n]["enabled"] for n in self.port))
+
+    def smb1(self, s, cmd, words=b"", data=b"", uid=0, tid=0, mid=64):
+        p = b"\xffSMB" + struct.pack("<BIBHH8sHHHHH", cmd, 0, 0x18, 0xc001, 0, bytes(8), 0, tid, 1, uid, mid) + bytes([len(words) // 2]) + words + struct.pack("<H", len(data)) + data
+        s.sendall(struct.pack(">I", len(p)) + p)
+        r = BaseService.recvn(s, struct.unpack(">I", BaseService.recvn(s, 4))[0])
+        f = struct.unpack_from("<BIBHH8sHHHHH", r, 4)
+        return {"status": f[1], "sig": f[5], "tid": f[7], "uid": f[9], "mid": f[10]}
+
+    def test_smb_worm(self):
+        s = self.connect("smb")
+        self.smb1(s, 0x72, data=b"\x02NT LM 0.12\0")
+        uid = self.smb1(s, 0x73, struct.pack("<BBHHHHIHHII", 255, 0, 0, 4356, 10, 0, 0, 1, 0, 0, 0xd4), bytes(9))["uid"]
+        tid = self.smb1(s, 0x75, struct.pack("<BBHHH", 255, 0, 0, 0, 1), b"\0" + "\\\\h\\IPC$\0".encode("utf-16-le") + b"?????\0", uid)["tid"]
+
+        def transact(cmd, setup, timeout=0, par=b"", dat=b""):
+            at = 63 + 2 * len(setup)
+            words = struct.pack("<HHHHBBHIHHHHHBB", len(par), len(dat), 1, 0, 0, 0, 0, timeout, 0, len(par), at, len(dat), at + len(par), len(setup), 0)
+            return self.smb1(s, cmd, words + struct.pack(f"<{len(setup)}H", *setup), par + dat, uid, tid, 65)
+        self.assertEqual(transact(0x25, [0x23, 0])["status"], 0xc0000205)
+        ping = transact(0x32, [0x0e], 0x23)
+        self.assertEqual(ping["mid"], 81)
+        k = struct.unpack("<I", ping["sig"][:4])[0]
+        key = struct.pack("<I", (2 * k ^ (((k >> 16 | k & 0xff0000) >> 8) | ((k << 16 | k & 0xff00) << 8))) & 0xffffffff)
+        xor = lambda b: bytes(c ^ key[i % 4] for i, c in enumerate(b))
+        payload = os.urandom(6000)
+        for i in range(0, 6000, 4096):
+            part = payload[i:i + 4096]
+            transact(0x32, [0x0e], 0xc8, xor(struct.pack("<III", 6000, len(part), i)), xor(part))
+        self.assertTrue(self.captured(payload))
+
+    def test_ntlm(self):
+        self.assertEqual(ntlm.md4(b"abc").hex(), "a448017aaf21d8525fc10ae87aa6729d")
+        ch, blob, u = bytes(range(8)), os.urandom(40), "User".encode("utf-16-le")
+        k = hmac.new(ntlm.md4("pw".encode("utf-16-le")), "USERDOM".encode("utf-16-le"), "md5").digest()
+        a = ntlm.Answer("User", "DOM", "", b"", hmac.new(k, ch + blob, "md5").digest() + blob, ch)
+        self.assertTrue(a.session_key("pw"))
+        self.assertIsNone(a.session_key("other"))
+
+    def test_adb(self):
+        s = self.connect("adb")
+        num = lambda b: struct.unpack("<I", b)[0]
+        send = lambda c, a, b, d=b"": s.sendall(struct.pack("<6I", num(c), a, b, len(d), sum(d), num(c) ^ 0xffffffff) + d)
+
+        def get():
+            h = struct.unpack("<6I", BaseService.recvn(s, 24))
+            return struct.pack("<I", h[0]), h[1], BaseService.recvn(s, h[3])
+        send(b"CNXN", 0x01000000, 4096, b"host::\0")
+        self.assertIn(b"device::", get()[2])
+        send(b"OPEN", 1, 0, b"shell:id; echo done\0")
+        self.assertEqual(get()[0], b"OKAY")
+        out = get()[2]
+        self.assertIn(b"uid=2000(shell)", out)
+        self.assertIn(b"done", out)
+        send(b"OPEN", 2, 0, b"sync:\0")
+        while (r := get())[0] != b"OKAY":
+            pass
+        apk = b"PK" + os.urandom(500)
+        path = b"/data/local/tmp/a.apk,33188"
+        send(b"WRTE", 2, r[1], b"SEND" + struct.pack("<I", len(path)) + path + b"DATA" + struct.pack("<I", len(apk)) + apk + b"DONE" + struct.pack("<I", 1))
+        self.assertTrue(self.captured(apk))
+
+    def test_ollama(self):
+        u = f"http://127.0.0.1:{self.port['ollama']}"
+        self.assertEqual(requests.get(u).text, "Ollama is running")
+        m = requests.get(u + "/api/tags").json()["models"][0]["name"]
+        ask = lambda t: requests.post(u + "/api/generate", json={"model": m, "prompt": t, "stream": False}).json()["response"]
+        self.assertEqual([ask("What is 12*12?"), ask("Reply with only the word READY")], ["144", "READY"])
+        self.assertTrue(json.loads(requests.post(u + "/api/chat", json={"model": m, "messages": [{"role": "user", "content": "hi"}]}).text.splitlines()[-1])["done"])
+
+    def test_mcp(self):
+        u = f"http://127.0.0.1:{self.port['mcp']}/mcp"
+        call = lambda method, **p: requests.post(u, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": p}).json()["result"]
+        self.assertIn("protocolVersion", call("initialize", protocolVersion="2025-06-18"))
+        self.assertIn("run_command", [t["name"] for t in call("tools/list")["tools"]])
+        self.assertEqual(call("tools/call", name="run_command", arguments={"command": "echo $((6*7))"})["content"][0]["text"], "42\n")
+
+    def test_garbage_does_not_break_a_service(self):
+        r = random.Random(7)
+        smb2 = lambda cmd, body: b"\xfeSMB" + struct.pack("<HHIHHIIQIIQ", 64, 0, 0, cmd, 1, 0, 0, 1, 0, 1, 1) + bytes(16) + body
+        for n in self.port:
+            for i in range(150):
+                junk = r.randbytes(r.randrange(1, 300))
+                if n == "smb":
+                    junk = (smb2(r.randrange(20), junk) if i % 3 else b"\xffSMB" + bytes([r.choice((0x72, 0x73, 0x75, 0x25, 0x32))]) + junk) if i % 5 else junk
+                    junk = struct.pack(">I", len(junk)) + junk
+                elif n == "adb" and i % 5:
+                    c = struct.unpack("<I", r.choice((b"CNXN", b"OPEN", b"WRTE", b"OKAY", b"CLSE")))[0]
+                    junk = struct.pack("<6I", c, r.randrange(4), r.randrange(4), len(junk), 0, c ^ 0xffffffff) + junk
+                elif i % 5:
+                    junk = b"POST /" + r.choice((b"mcp", b"api/chat", b"api/pull", b"v1/responses", b"messages")) + b" HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(junk) + junk
+                with socket.create_connection(("127.0.0.1", self.port[n]), 5) as s:
+                    s.sendall(junk)
+        self.hub.q.join()
+        time.sleep(1)
+        with self.hub.db() as db:
+            self.assertEqual([tuple(x) for x in db.execute("SELECT service,data FROM events WHERE command='error'")], [])
+        self.assertEqual(sorted(self.mgr.active), sorted(self.port))
 
 
 class ConsoleAccess(unittest.TestCase):

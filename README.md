@@ -4,10 +4,12 @@
 
 ## Features
 
-- **Multi-Protocol Emulation** - SSH, Telnet, FTP, HTTP, MySQL, MSSQL, RDP, VNC, Redis, Elasticsearch and the Docker API
+- **Multi-Protocol Emulation** - SSH, Telnet, FTP, HTTP, MySQL, MSSQL, RDP, VNC, Redis, Elasticsearch, the Docker API, SMB (Server Message Block), ADB (Android Debug Bridge), Ollama and MCP (Model Context Protocol)
 - **Shared Fake Host** - Every service presents the same machine. A file an attacker uploads over FTP is there when the same address logs in over SSH
 - **Fake Shell** - Runs loops, conditions, functions, pipes and scripts against an in-memory file system. Nothing an attacker types reaches the real host
 - **Known Exploit Decoys** - The HTTP service answers exploits for routers, cameras, NAS (network attached storage) devices, Apache 2.4.49, PHPUnit, ThinkPHP, PHP-CGI, Confluence, Struts and Spring Boot Actuator
+- **Windows File Server** - SMB poses as an unpatched Windows Server 2008 R2. It records logins, keeps every file dropped on a share, accepts PsExec style service installs and collects the payloads that EternalBlue worms upload
+- **AI Endpoints** - Ollama and MCP record the prompts, tool definitions and commands sent by people looking for free computing power or a way in. Replies are canned and no model runs
 - **Session Replay** - SSH, Telnet and VNC terminal sessions are recorded and played back in the console. Recordings also open in asciinema
 - **Planted Credentials** - Fake database, administrator and API (application programming interface) credentials are unique to each honeypot. An alert is raised when one is used
 - **Payload Capture** - Uploaded and dropped files are stored by SHA-256 and never executed. Files the attacker tries to download are fetched for analysis
@@ -90,13 +92,15 @@ Keep the console off the interface that faces the internet. Its sign-in page sho
 | FTP | 2121 | | Redis | 6379 |
 | HTTP | 8080 | | Elasticsearch | 9200 |
 | MySQL | 3306 | | Docker API | 2375 |
-| MSSQL | 1433 | | | |
+| MSSQL | 1433 | | SMB | 4445 |
+| ADB | 5555 | | Ollama | 11434 |
+| MCP | 8000 | | | |
 
-All eleven services run by default. Turn off the ones you do not want in the console.
+SMB, ADB, Ollama and MCP are off until you turn them on in the console or apply a profile that uses them. The other eleven run by default. A server that answers on all of these ports at once does not look real, so for an internet facing honeypot pick a profile on the Deception page. Profiles include a Linux web server, a Windows file server, an AI server and an Android TV box.
 
 Each service has three interaction levels. Low answers like the real service and records login attempts, but never lets anyone in. Medium accepts logins and gives limited responses. High, which is the default, gives the attacker the full fake environment.
 
-Ports below 1024 need root, so SSH, Telnet, FTP and HTTP use higher ports by default. Attackers look for these services on their standard ports, so redirect that traffic to Jebakan. An installed service can also use the standard ports directly. Move your own SSH service to another port first or you will lose access to the machine.
+Ports below 1024 need root, so SSH, Telnet, FTP, HTTP and SMB use higher ports by default. Attackers look for these services on their standard ports, so redirect that traffic to Jebakan. An installed service can also use the standard ports directly. Move your own SSH service to another port first or you will lose access to the machine.
 
 ```
 sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-ports 2222

@@ -354,7 +354,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "logins": one("SELECT COUNT(*) n FROM events WHERE ts>? AND kind='login'"), "payloads": one("SELECT COUNT(DISTINCT sha256) n FROM captures WHERE ts>?")},
                 "sources": self.geo(self.rows("SELECT ip, COUNT(*) n, MAX(risk) risk, GROUP_CONCAT(DISTINCT service) services, MAX(ts) last FROM events WHERE ts>? AND kind NOT IN ('system','output') GROUP BY ip ORDER BY n DESC LIMIT 8", (since,))),
                 "credentials": self.rows(f"SELECT {J % 'username'} u, {J % 'password'} p, COUNT(*) n FROM events WHERE ts>? AND kind='auth' AND command='login_attempt' GROUP BY 1,2 ORDER BY n DESC LIMIT 8", (since,)),
-                "commands": self.rows("SELECT command, COUNT(*) n FROM events WHERE ts>? AND kind='command' AND service IN ('ssh','telnet','vnc','docker') AND command NOT LIKE 'docker_api%' GROUP BY 1 ORDER BY n DESC LIMIT 8", (since,)),
+                "commands": self.rows("SELECT command, COUNT(*) n FROM events WHERE ts>? AND kind='command' AND service IN ('ssh','telnet','vnc','docker','adb') AND command NOT LIKE 'docker_api%' AND command NOT LIKE 'adb_%' GROUP BY 1 ORDER BY n DESC LIMIT 8", (since,)),
                 "alerts": self.rows("SELECT * FROM alerts ORDER BY id DESC LIMIT 6")}
 
     def where(self, cols):

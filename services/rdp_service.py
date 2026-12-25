@@ -42,11 +42,7 @@ import ssl
 import struct
 
 from services.base_service import BaseService
-
-
-def der(tag, body):
-    n = len(body)
-    return bytes([tag]) + (bytes([n]) if n < 128 else b"\x81" + bytes([n]) if n < 256 else b"\x82" + struct.pack(">H", n)) + body
+from services.ntlm import Answer, challenge_message, der
 
 
 def certificate(folder, cn):
@@ -124,37 +120,14 @@ class RDPService(BaseService):
             sess.log("rdp_non_ntlm_auth")
             return
         challenge = os.urandom(8)
-        nb = self.sc["domain"].upper()[:15] or self.sc["server_name"].upper()[:15]
-        host = self.sc["server_name"]
-        u16 = lambda s: s.encode("utf-16-le")
-        av = lambda i, b: struct.pack("<HH", i, len(b)) + b
-        ft = int((datetime.datetime.now(datetime.timezone.utc) - datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)).total_seconds() * 1e7)
-        info = av(2, u16(nb)) + av(1, u16(host.upper()[:15])) + av(4, u16("corp.local")) + av(3, u16(host.lower() + ".corp.local")) + av(7, struct.pack("<Q", ft)) + av(0, b"")
-        try:
-            v = [int(x) for x in self.sc["os_version"].split(".")]
-            osver = struct.pack("<BBH3xB", v[0], v[1], v[2], 15)
-        except (ValueError, IndexError, struct.error):
-            osver = struct.pack("<BBH3xB", 10, 0, 17763, 15)
-        name = u16(nb)
-        m2 = b"NTLMSSP\0" + struct.pack("<IHHII", 2, len(name), len(name), 56, 0xe28a8215) + challenge + bytes(8) \
-            + struct.pack("<HHI", len(info), len(info), 56 + len(name)) + osver + name + info
+        m2 = challenge_message(challenge, self.sc["domain"], self.sc["server_name"], self.sc["os_version"])
         head = der(0xa0, der(2, bytes([min(ver, 6)])))
         t.sendall(der(0x30, head + der(0xa1, der(0x30, der(0x30, der(0xa0, der(4, m2)))))))
         _, m3 = self.read_ts(t)
-        if len(m3) < 64 or m3[8] != 3:
+        a = Answer.parse(m3, challenge)
+        if a is None:
             sess.log("rdp_auth_incomplete")
             return
-
-        def field(off):
-            n, _, o = struct.unpack_from("<HHI", m3, off)
-            return m3[o:o + n]
-        nt, uni = field(20), struct.unpack_from("<I", m3, 60)[0] & 1
-        dec = lambda b: b.decode("utf-16-le" if uni else "latin1", "replace")
-        dom, user, ws = dec(field(28)), dec(field(36)), dec(field(44))
-        if len(nt) > 24:
-            hsh, kind = f"{user}::{dom}:{challenge.hex()}:{nt[:16].hex()}:{nt[16:].hex()}", "NetNTLMv2"
-        else:
-            hsh, kind = f"{user}::{dom}:{field(12).hex()}:{nt.hex()}:{challenge.hex()}", "NetNTLMv1"
-        self.login(sess, user, None, domain=dom, workstation=ws, hash=hsh, hash_type=kind)
+        self.login(sess, a.user, None, domain=a.domain, workstation=a.workstation, hash=a.hash, hash_type=a.hash_type)
         # TSRequest.errorCode = STATUS_LOGON_FAILURE
         t.sendall(der(0x30, head + (der(0xa4, der(2, b"\xc0\x00\x00\x6d")) if ver >= 3 else b"")))

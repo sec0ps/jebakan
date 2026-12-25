@@ -14,7 +14,8 @@ const h = (tag, props, ...kids) => {
 };
 const svg = (tag, props, ...kids) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in props) e.setAttribute(k, props[k]); e.append(...kids); return e; };
 const app = document.getElementById("app");
-const NAMES = {ssh: "SSH", http: "HTTP", ftp: "FTP", telnet: "Telnet", mysql: "MySQL", mssql: "MSSQL", rdp: "RDP", vnc: "VNC", redis: "Redis", elasticsearch: "Elasticsearch", docker: "Docker API", console: "Console", central: "Central server"};
+const NAMES = {ssh: "SSH", http: "HTTP", ftp: "FTP", telnet: "Telnet", mysql: "MySQL", mssql: "MSSQL", rdp: "RDP", vnc: "VNC", redis: "Redis", elasticsearch: "Elasticsearch", docker: "Docker API", smb: "SMB", adb: "Android ADB", ollama: "Ollama", mcp: "MCP", console: "Console", central: "Central server"};
+const SERVICES = Object.keys(NAMES).filter(n => n !== "console" && n !== "central");
 const KINDS = {connection: "Connection", auth: "Login attempt", login: "Logged in", command: "Command", attack: "Attack", payload: "File", honeytoken: "Decoy used", info: "Detail", system: "Honeypot"};
 const LEVELS = {low: "Low", medium: "Medium", high: "High"};
 let timer = 0, gen = 0, dirty = false;
@@ -148,7 +149,7 @@ async function sessions(p, q, ok) {
   let last = d.sessions.length ? d.sessions.at(-1).start : 0;
   frame("sessions", h("div", {class: "top"}, h("h1", null, "Sessions"), h("span", {class: "sp"}),
     h("select", {"aria-label": "Show", onchange: e => set("show", e.target.value)}, opt("", "All sessions", f.show || ""), opt("active", "Ran something", f.show), opt("in", "Logged in", f.show)),
-    h("select", {"aria-label": "Service", onchange: e => set("service", e.target.value)}, opt("", "Every service", f.service || ""), Object.keys(NAMES).slice(0, 11).map(n => opt(n, NAMES[n], f.service))),
+    h("select", {"aria-label": "Service", onchange: e => set("service", e.target.value)}, opt("", "Every service", f.service || ""), SERVICES.map(n => opt(n, NAMES[n], f.service))),
     h("input", {"aria-label": "Source address", placeholder: "Source address", value: f.ip || "", onchange: e => set("ip", e.target.value.trim())})), t, d.sessions.length === 100 ? more : null);
 }
 // Plays an asciicast. Handles what the fake shell prints: text, CR, LF, backspace and clear screen.
@@ -179,6 +180,9 @@ function line(e) {
   const d = e.data, s = x => typeof x === "string" ? x : JSON.stringify(x);
   if (e.kind === "command" || e.kind === "attack" && d.path) {
     let t = d.query || (d.method ? d.method + " " + d.target : e.command);
+    if (e.command.startsWith("smb_") && d.query) t = e.command.slice(4).replace(/_/g, " ") + " " + t;
+    const more = [d.tool, d.model, d.tools && d.tools.length ? "tools: " + d.tools.join(", ") : "", d.result, d.service && "service " + d.service].filter(Boolean).map(s).join("; ");
+    if (more) t += (t.includes("\n") ? "\n[" : "  [") + more + "]";
     if (d.form) t += "\n" + Object.entries(d.form).map(([k, v]) => k + "=" + v).join("&"); else if (d.body) t += "\n" + d.body;
     return [e.kind === "attack" ? "bad" : "cmd", t + (d.attack_types ? "\n[" + d.attack_types.join(", ") + "]" : "")];
   }
@@ -214,7 +218,7 @@ async function events(p, q, ok) {
   const more = h("button", {onclick: act(async () => { const n = (await api("events?" + qs({before: last}))).events; n.forEach(e => t.querySelector("tbody").append(tr(e))); if (n.length) last = n.at(-1).id; if (n.length < 100) more.remove(); })}, "Load older events");
   frame("events", h("div", {class: "top"}, h("h1", null, "Events"), h("span", {class: "sp"}),
     h("select", {"aria-label": "Type", onchange: e => set("kind", e.target.value)}, opt("", "Every type", f.kind || ""), Object.keys(KINDS).map(k => opt(k, KINDS[k], f.kind))),
-    h("select", {"aria-label": "Service", onchange: e => set("service", e.target.value)}, opt("", "Every service", f.service || ""), Object.keys(NAMES).slice(0, 11).map(n => opt(n, NAMES[n], f.service))),
+    h("select", {"aria-label": "Service", onchange: e => set("service", e.target.value)}, opt("", "Every service", f.service || ""), SERVICES.map(n => opt(n, NAMES[n], f.service))),
     h("input", {"aria-label": "Search", type: "search", placeholder: "Search text", value: f.q || "", onchange: e => set("q", e.target.value)}),
     h("a", {class: "btn", href: "/api/events/export?" + qs(), download: true}, "Export")), t, d.length === 100 ? more : null);
   const poll = async () => { if (!ok()) return; try { if (first) { const n = (await api("events?" + qs({after: first}))).events; if (!ok()) return; if (n.length) { first = n[0].id; t.querySelector("tbody").prepend(...n.map(tr)); } } } catch { } if (ok()) timer = setTimeout(poll, 4000); };
