@@ -29,365 +29,132 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-RDP (Remote Desktop Protocol) service emulator for the honeypot system
+RDP: X.224 negotiation, TLS, and Network Level Authentication (CredSSP/NTLM).
+
+The username cookie, workstation, domain and a crackable NetNTLMv2 hash are what the client
+actually sent. RDP never reveals a cleartext password at this stage, so none is reported.
 """
 
-import socket
-import threading
-import logging
 import datetime
-import json
 import os
-import time
+import re
+import ssl
 import struct
-import random
-from typing import Dict, List, Any, Tuple, Optional
 
 from services.base_service import BaseService
 
+
+def der(tag, body):
+    n = len(body)
+    return bytes([tag]) + (bytes([n]) if n < 128 else b"\x81" + bytes([n]) if n < 256 else b"\x82" + struct.pack(">H", n)) + body
+
+
+def certificate(folder, cn):
+    """Self-signed certificate like the one Windows generates; cached per computer name."""
+    path = os.path.join(folder, "rdp_" + re.sub(r"[^\w.-]", "_", cn) + ".pem")
+    if not os.path.exists(path):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization as ser
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        key = rsa.generate_private_key(65537, 2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn[:64])])
+        start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=40)
+        cert = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number()) \
+            .not_valid_before(start).not_valid_after(start + datetime.timedelta(days=182)).sign(key, hashes.SHA256())
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()) + cert.public_bytes(ser.Encoding.PEM))
+    return path
+
+
 class RDPService(BaseService):
-    """RDP service emulator for the honeypot"""
+    name = "rdp"
 
-    def __init__(self, host: str, port: int, config: Dict[str, Any], unified_logger=None):
-        """
-        Initialize the RDP service
-    
-        Args:
-            host: Host IP to bind to
-            port: Port to listen on
-            config: Global configuration dictionary
-            unified_logger: Unified logger instance for centralized logging
-        """
-        super().__init__(host, port, config, "rdp")
-        
-        # Store unified logger instance
-        self.unified_logger = unified_logger
-    
-        # RDP specific configurations
-        self.server_name = self.service_config.get("server_name", "WIN-SERVER2019")
-        self.os_version = self.service_config.get("os_version", "Windows Server 2019")
-
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int],
-                     connection_data: Dict[str, Any]) -> None:
-        """
-        Handle a client connection to the RDP service
-    
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        connection_data["data"]["connection_time"] = datetime.datetime.now().isoformat()
-        
-        # Log connection attempt to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="rdp",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="connection_attempt",
-                additional_data={"timestamp": datetime.datetime.now().isoformat()}
-            )
-    
+    def __init__(self, *a):
+        super().__init__(*a)
+        d = os.path.join(os.path.dirname(self.hub.db_path), "keys")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(certificate(d, self.sc["server_name"]))
         try:
-            # Log connection attempt
-            self.logger.info(f"RDP connection attempt from {address[0]}:{address[1]}")
-    
-            # Receive initial X.224 connection request
-            x224_data = self._receive_with_timeout(client_socket, 1024)
-            if not x224_data:
-                return
-    
-            connection_data["data"]["x224_connection_request"] = x224_data.hex()
-            
-            # Log X.224 connection request to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="rdp_x224_request",
-                    additional_data={"x224_data": x224_data.hex()}
-                )
-    
-            # Send X.224 connection confirm
-            self._send_x224_connection_confirm(client_socket)
-    
-            # Wait for MCS connect initial
-            mcs_data = self._receive_with_timeout(client_socket, 1024)
-            if not mcs_data:
-                return
-    
-            connection_data["data"]["mcs_connect_initial"] = mcs_data.hex()
-            
-            # Log MCS connect initial to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="rdp_mcs_connect",
-                    additional_data={"mcs_data": mcs_data.hex()}
-                )
-    
-            # Send MCS connect response - indication server is ready
-            self._send_mcs_connect_response(client_socket)
-    
-            # Simulate secure channel establishment and capability exchange
-            # In a real implementation, this would involve a more complex exchange
-            time.sleep(0.5)
-    
-            # Simulate sending login screen
-            self._send_login_screen(client_socket)
-            
-            # Log sending login screen to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="rdp_login_screen_sent",
-                    additional_data={"server_name": self.server_name, "os_version": self.os_version}
-                )
-    
-            # Wait for credentials
-            cred_data = self._receive_with_timeout(client_socket, 1024)
-            if not cred_data:
-                return
-    
-            # Extract username/password (very simplified - in a real scenario this would be encrypted)
-            username, password = self._extract_credentials(cred_data, address)
-    
-            # Log the authentication attempt
-            auth_data = {
-                "username": username,
-                "password": password,
-                "timestamp": datetime.datetime.now().isoformat()
-            }
-    
-            if "auth_attempts" not in connection_data["data"]:
-                connection_data["data"]["auth_attempts"] = []
-    
-            connection_data["data"]["auth_attempts"].append(auth_data)
-    
-            self.logger.info(f"RDP authentication attempt from {address[0]} with username '{username}' and password '{password}'")
-            
-            # Log authentication attempt to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="login_attempt",
-                    additional_data={
-                        "username": username,
-                        "password": password,
-                        "success": False,  # Always false in honeypot
-                    }
-                )
-    
-            # Always deny access (it's a honeypot)
-            self._send_login_failed(client_socket)
-            
-            # Log login failure to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="login_failure",
-                    additional_data={
-                        "username": username,
-                        "password": password
-                    }
-                )
-    
-            # Keep connection open for a bit to simulate a real server
-            time.sleep(2)
-    
-        except Exception as e:
-            self.logger.error(f"Error handling RDP client: {e}")
-            connection_data["error"] = str(e)
-            
-            # Log error to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={"error": str(e)}
-                )
-        finally:
-            client_socket.close()
+            self.tls.set_ciphers("ALL:@SECLEVEL=0")           # old bots speak old TLS
+            self.tls.minimum_version = ssl.TLSVersion.TLSv1
+        except (ssl.SSLError, ValueError):
+            pass
 
-    def _receive_with_timeout(self, client_socket: socket.socket, buffer_size: int, timeout: int = 10) -> bytes:
-        """Receive data with timeout"""
-        client_socket.settimeout(timeout)
+    def handle(self, sock, sess):
+        h = self.recvn(sock, 4)
+        if h[0] != 3:
+            sess.log("rdp_not_tpkt", raw=h.hex())
+            return
+        pdu = self.recvn(sock, struct.unpack(">H", h[2:])[0] - 4, 4096)
+        cookie = re.search(rb"mstshash=([^\r\n]{1,100})", pdu)
+        want = struct.unpack("<I", pdu[-4:])[0] if len(pdu) >= 14 and pdu[-8:-4] == b"\x01\x00\x08\x00" else 0
+        user = cookie[1].decode("latin1") if cookie else None
+        sess.log("rdp_connect", kind="auth" if user else "info", username=user, requested_protocols=want,
+                 nla=bool(want & 2), tls=bool(want & 1))
+        if not want & 2:
+            # the reply a server with NLA enforced gives: HYBRID_REQUIRED_BY_SERVER
+            sock.sendall(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x03\x00\x08\x00\x05\x00\x00\x00")
+            return
+        sock.sendall(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x1f\x08\x00\x02\x00\x00\x00")
         try:
-            return client_socket.recv(buffer_size)
-        except socket.timeout:
-            self.logger.warning("Socket receive timed out")
-            return b""
+            t = self.tls.wrap_socket(sock.dup(), server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            sess.log("rdp_tls_failed", error=str(e)[:200])
+            return
+        with t:
+            t.settimeout(30)
+            self.nla(t, sess)
 
-    def _send_x224_connection_confirm(self, client_socket: socket.socket) -> None:
-        """Send X.224 Connection Confirm - simplified version"""
-        # Create a simplified X.224 Connection Confirm PDU
-        data = bytearray([
-            0x03,  # Length indicator
-            0x00, 0x00, 0x0D,  # Length
-            0x0E,  # X.224 Connection Confirm
-            0x00, 0x00, 0x00,  # Unused
-            0x00, 0x00,  # Source reference
-            0x00, 0x00,  # Destination reference
-            0x00   # Class options
-        ])
+    def read_ts(self, t):
+        h = self.recvn(t, 2)
+        n = h[1]
+        if n & 0x80:
+            n = int.from_bytes(self.recvn(t, n & 0x7f, 4), "big")
+        body = self.recvn(t, n, 65536)
+        ver = re.search(rb"\xa0\x03\x02\x01(.)", body[:8], re.S)
+        i = body.find(b"NTLMSSP\0")
+        return ver[1][0] if ver else 2, body[i:] if i >= 0 else b""
 
-        client_socket.send(data)
-
-    def _send_mcs_connect_response(self, client_socket: socket.socket) -> None:
-        """Send MCS Connect Response - simplified version"""
-        # Create a very simplified MCS Connect Response
-        # Real RDP implementations would have a more complex structure
-        data = bytearray([
-            0x03, 0x00, 0x00, 0x0B,  # TPKT header
-            0x02, 0xF0, 0x80,  # X.224 Data Header
-            0x7F, 0x66, 0x5A, 0x01  # MCS Connect Response simplified
-        ])
-
-        client_socket.send(data)
-
-    def _send_login_screen(self, client_socket: socket.socket) -> None:
-        """Send simulated login screen - in real RDP this would be image data"""
-        # In a real implementation, this would send graphical data for the login screen
-        # For our honeypot, we'll just send a marker to indicate this is where the login screen would appear
-        data = bytearray([
-            0x03, 0x00, 0x00, 0x0F,  # TPKT header
-            0x02, 0xF0, 0x80,  # X.224 Data Header
-            # Dummy data representing login screen command
-            0x68, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x12
-        ])
-
-        client_socket.send(data)
-
-    def _extract_credentials(self, data: bytes, address: Tuple[str, int]) -> Tuple[str, str]:
-        """
-        Extract credentials from login data - simplified method
-    
-        In a real RDP connection, credentials would be encrypted and properly parsed.
-        For the honeypot, we'll simulate credential extraction.
-    
-        Args:
-            data: Raw data containing RDP login information
-            address: Client address tuple (ip, port)
-    
-        Returns:
-            Tuple of (username, password)
-        """
-        # For demo purposes, use fake credentials from our configuration
-        # In a real honeypot, we might try to parse what was actually sent
-        credentials = self.get_fake_credentials()
-    
-        # Log the raw data for potential later analysis
-        self.logger.debug(f"Raw login data (hex): {data.hex()}")
-        
-        # Log credential extraction attempt to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="rdp",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="rdp_credential_extraction",
-                additional_data={
-                    "raw_data_hex": data.hex()[:100],  # First 100 chars to avoid bloat
-                    "username": credentials["username"],
-                    "password": credentials["password"]
-                }
-            )
-    
-        return credentials["username"], credentials["password"]
-
-    def _send_login_failed(self, client_socket: socket.socket) -> None:
-        """Send login failure message"""
-        # In a real implementation, this would involve returning error data in proper RDP format
-        data = bytearray([
-            0x03, 0x00, 0x00, 0x0E,  # TPKT header
-            0x02, 0xF0, 0x80,  # X.224 Data Header
-            # Dummy data representing login failure
-            0x68, 0x00, 0x01, 0x03, 0xEA, 0xFF
-        ])
-
-        client_socket.send(data)
-
-    def start(self) -> None:
-        """Start the RDP service"""
+    def nla(self, t, sess):
+        ver, m1 = self.read_ts(t)
+        if len(m1) < 16 or m1[8] != 1:
+            sess.log("rdp_non_ntlm_auth")
+            return
+        challenge = os.urandom(8)
+        nb = self.sc["domain"].upper()[:15] or self.sc["server_name"].upper()[:15]
+        host = self.sc["server_name"]
+        u16 = lambda s: s.encode("utf-16-le")
+        av = lambda i, b: struct.pack("<HH", i, len(b)) + b
+        ft = int((datetime.datetime.now(datetime.timezone.utc) - datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)).total_seconds() * 1e7)
+        info = av(2, u16(nb)) + av(1, u16(host.upper()[:15])) + av(4, u16("corp.local")) + av(3, u16(host.lower() + ".corp.local")) + av(7, struct.pack("<Q", ft)) + av(0, b"")
         try:
-            self.sock.bind((self.host, self.port))
-            self.sock.listen(5)
-            self.running = True
-            
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="service_start",
-                    additional_data={"port": self.port}
-                )
-            
-            self.logger.info(f"RDP honeypot started on port {self.port}")
-            
-            while self.running:
-                try:
-                    client, addr = self.sock.accept()
-                    
-                    # Set a timeout for the client socket
-                    client.settimeout(self.config["resource_limits"]["connection_timeout"])
-                    
-                    # Check if we've reached the maximum connections
-                    if self.connection_count >= self.config["network"]["max_connections"]:
-                        self.logger.warning(f"Maximum connections reached, dropping connection from {addr[0]}")
-                        client.close()
-                        continue
-                    
-                    # Increment connection counters
-                    self.connection_count += 1
-                    self._increment_ip_counter(addr[0])
-                    
-                    # Log the connection
-                    self.logger.info(f"Connection from {addr[0]}:{addr[1]} to RDP service")
-                    
-                    # Start a new thread to handle the client
-                    client_handler = threading.Thread(
-                        target=self._handle_client_wrapper,
-                        args=(client, addr)
-                    )
-                    client_handler.daemon = True
-                    client_handler.start()
-                    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="rdp",
-                            attacker_ip="error",
-                            attacker_port=0,
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    self.logger.error(f"Error accepting connection: {e}")
-                    
-        except Exception as e:
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="rdp",
-                    attacker_ip="error",
-                    attacker_port=0,
-                    command="service_error",
-                    additional_data={"error": str(e)}
-                )
-            self.logger.error(f"Error starting RDP service: {e}")
-        finally:
-            if self.sock:
-                self.sock.close()
+            v = [int(x) for x in self.sc["os_version"].split(".")]
+            osver = struct.pack("<BBH3xB", v[0], v[1], v[2], 15)
+        except (ValueError, IndexError, struct.error):
+            osver = struct.pack("<BBH3xB", 10, 0, 17763, 15)
+        name = u16(nb)
+        m2 = b"NTLMSSP\0" + struct.pack("<IHHII", 2, len(name), len(name), 56, 0xe28a8215) + challenge + bytes(8) \
+            + struct.pack("<HHI", len(info), len(info), 56 + len(name)) + osver + name + info
+        head = der(0xa0, der(2, bytes([min(ver, 6)])))
+        t.sendall(der(0x30, head + der(0xa1, der(0x30, der(0x30, der(0xa0, der(4, m2)))))))
+        _, m3 = self.read_ts(t)
+        if len(m3) < 64 or m3[8] != 3:
+            sess.log("rdp_auth_incomplete")
+            return
+
+        def field(off):
+            n, _, o = struct.unpack_from("<HHI", m3, off)
+            return m3[o:o + n]
+        nt, uni = field(20), struct.unpack_from("<I", m3, 60)[0] & 1
+        dec = lambda b: b.decode("utf-16-le" if uni else "latin1", "replace")
+        dom, user, ws = dec(field(28)), dec(field(36)), dec(field(44))
+        if len(nt) > 24:
+            hsh, kind = f"{user}::{dom}:{challenge.hex()}:{nt[:16].hex()}:{nt[16:].hex()}", "NetNTLMv2"
+        else:
+            hsh, kind = f"{user}::{dom}:{field(12).hex()}:{nt.hex()}:{challenge.hex()}", "NetNTLMv1"
+        self.login(sess, user, None, domain=dom, workstation=ws, hash=hsh, hash_type=kind)
+        # TSRequest.errorCode = STATUS_LOGON_FAILURE
+        t.sendall(der(0x30, head + (der(0xa4, der(2, b"\xc0\x00\x00\x6d")) if ver >= 3 else b"")))

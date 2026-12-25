@@ -29,519 +29,189 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-Elasticsearch service emulator for the honeypot system
+Elasticsearch REST API with live indices. Each source keeps its own copy, so a wipe-and-ransom
+run sees its deletes and its ransom note take effect.
 """
 
-import socket
-import threading
-import logging
-import datetime
+import copy
+import hashlib
 import json
-import os
-import time
 import re
-import random
-from typing import Dict, List, Any, Tuple
+import time
 
-from services.base_service import BaseService
+from services.base_service import BaseService, LineReader
+from services.httpbase import BadRequest, read_request, response
 
 
 class ElasticsearchService(BaseService):
-    def __init__(self, host: str, port: int, config: Dict[str, Any], unified_logger=None):
-        """
-        Initialize the Elasticsearch service
-        
-        Args:
-            host: Host IP to bind to
-            port: Port to listen on
-            config: Global configuration dictionary
-            unified_logger: Unified logger instance for centralized logging
-        """
-        super().__init__(host, port, config, "elasticsearch")
-        
-        # Store unified logger instance
-        self.unified_logger = unified_logger
-        
-        self.server_version = self.service_config.get("server_version", "6.8.0")
-        self.cluster_name = self.service_config.get("cluster_name", "elasticsearch-cluster")
-        self.indices = ["users", "config", "logs", "transactions", "passwords"]
-        self.fake_data = self._generate_fake_data()
+    name = "elasticsearch"
 
-    def _generate_fake_data(self) -> Dict[str, List[Dict[str, Any]]]:
-        return {
-            "users": [
-                {"_id": "1", "username": "admin", "email": "admin@example.com", "admin": True},
-                {"_id": "2", "username": "user1", "email": "user1@example.com", "admin": False},
-                {"_id": "3", "username": "system", "email": "system@internal", "admin": True}
-            ],
-            "config": [
-                {"_id": "1", "name": "database", "host": "db", "username": "dbuser", "password": "dbpass123"},
-                {"_id": "2", "name": "api", "key": "api-key-xyz"},
-                {"_id": "3", "name": "email", "smtp": "mail.example.com", "username": "mailer", "password": "smtp-password"}
-            ],
-            "logs": [
-                {"_id": "1", "timestamp": "2024-01-01T00:00:00Z", "level": "INFO", "message": "Startup complete"},
-                {"_id": "2", "timestamp": "2024-01-01T00:05:00Z", "level": "ERROR", "message": "DB connection failed"}
-            ]
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.state = {}
+        b = self.bait
+        self.seed = {
+            "users": [{"username": "admin", "email": "admin@corp.local", "role": "superuser"}, {"username": "jmiller", "email": "jmiller@corp.local", "role": "analyst"},
+                      {"username": b.db_user, "email": "svc@corp.local", "role": "service"}],
+            "logs-2024.11": [{"@timestamp": f"2024-11-{d:02}T0{d % 9}:14:03Z", "level": "ERROR" if d % 5 == 0 else "INFO", "service": "portal", "message": "connection pool exhausted" if d % 5 == 0 else "request completed"} for d in range(1, 29)],
+            "customers": [{"id": i, "company": c, "city": "Dallas"} for i, c in enumerate(("Miller Supply", "Harris Group", "Baker LLC", "Walker Partners"), 1)],
         }
+        if self.config["deception"]["breadcrumbs"]:
+            self.seed["app-config"] = [{"name": "database", "host": "127.0.0.1", "username": b.db_user, "password": b.db_pass}, {"name": "api", "key": b.api_key}]
 
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int], connection_data: Dict[str, Any]) -> None:
-        """
-        Handle a client connection to the Elasticsearch service
-        
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        connection_data["data"]["connection_time"] = datetime.datetime.now().isoformat()
-        queries = []
-        
-        # Log connection attempt to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="elasticsearch",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="connection_attempt",
-                additional_data={"timestamp": datetime.datetime.now().isoformat()}
-            )
-    
+    def indices(self, ip):
+        with self.lock:
+            if ip not in self.state:
+                if len(self.state) >= 500:
+                    self.state.pop(next(iter(self.state)))
+                self.state[ip] = {n: {str(i): d for i, d in enumerate(copy.deepcopy(v), 1)} for n, v in self.seed.items()}
+            return self.state[ip]
+
+    def handle(self, sock, sess):
+        r = LineReader(sock)
+        while True:
+            try:
+                q = read_request(r, sock=sock)
+            except BadRequest as e:
+                sess.log("malformed_request", detail=str(e))
+                return sock.sendall(response(400))
+            body = q.body.decode("utf-8", "replace")
+            sess.command(f"{q.method} {q.target}" + (f"\n{body[:6000]}" if body else ""), f"elasticsearch_{q.method}")
+            if '"script"' in body or "script_fields" in body:
+                sess.log("elasticsearch_script_injection", kind="attack", body=body[:4000])
+            status, out = self.route(q, body, sess)
+            ctype = "text/plain; charset=UTF-8" if isinstance(out, str) else "application/json; charset=UTF-8"
+            data = out if isinstance(out, str) else json.dumps(out, indent=2 if "pretty" in q.query else None)
+            sock.sendall(response(status, data, ctype, head_only=q.method == "HEAD", keep=q.keep))
+            if not q.keep:
+                return
+
+    @staticmethod
+    def error(status, typ, reason):
+        e = {"type": typ, "reason": reason}
+        return status, {"error": dict(e, root_cause=[e]), "status": status}
+
+    def route(self, q, body, sess):
+        parts, m, ix = [p for p in q.path.split("/") if p], q.method, self.indices(sess.ip)
+        ver, cluster, node = self.sc["server_version"], self.sc["cluster_name"], self.config["deception"]["system_info"]["hostname"]
+        uid = hashlib.md5(cluster.encode()).hexdigest()[:22]
+        write = m in ("PUT", "POST", "DELETE") and not (parts and parts[-1] in ("_search", "_count", "_msearch"))
+        if self.level != "high" and write or self.level == "low" and parts:
+            return self.error(403, "security_exception", "action is unauthorized")
+        if not parts:
+            return 200, {"name": node, "cluster_name": cluster, "cluster_uuid": uid, "version": {"number": ver, "build_flavor": "default", "build_type": "deb", "build_hash": "65b6179", "build_date": "2019-05-15T20:06:13.172855Z", "build_snapshot": False, "lucene_version": "7.7.0", "minimum_wire_compatibility_version": "5.6.0", "minimum_index_compatibility_version": "5.0.0"}, "tagline": "You Know, for Search"}
+        p, sub = parts[0], parts[1] if len(parts) > 1 else ""
+        if p == "_cluster":
+            if sub in ("health", ""):
+                return 200, {"cluster_name": cluster, "status": "yellow", "timed_out": False, "number_of_nodes": 1, "number_of_data_nodes": 1, "active_primary_shards": len(ix) * 5, "active_shards": len(ix) * 5, "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": len(ix) * 5}
+            return 200, {"cluster_name": cluster, "cluster_uuid": uid, "persistent": {}, "transient": {}, "indices": {"count": len(ix)}, "nodes": {"count": {"total": 1}}}
+        if p == "_nodes":
+            return 200, {"_nodes": {"total": 1, "successful": 1, "failed": 0}, "cluster_name": cluster, "nodes": {uid: {"name": node, "transport_address": self.config["deception"]["system_info"]["ip"] + ":9300", "host": node, "version": ver, "roles": ["master", "data", "ingest"], "os": {"name": "Linux", "arch": "amd64"}, "jvm": {"version": "1.8.0_212"}}}}
+        if p == "_cat":
+            if sub == "indices":
+                rows = [f"yellow open {n} {hashlib.md5(n.encode()).hexdigest()[:22]} 5 1 {len(d)} 0 {len(d) * 4 + 3}kb {len(d) * 4 + 3}kb" for n, d in sorted(ix.items())]
+                return 200, "\n".join((["health status index uuid pri rep docs.count docs.deleted store.size pri.store.size"] if "v" in q.query else []) + rows) + "\n"
+            if sub == "nodes":
+                return 200, f"{self.config['deception']['system_info']['ip']} 31 96 4 0.08 0.03 0.01 mdi * {node}\n"
+            if sub == "health":
+                return 200, f"{int(time.time())} {time.strftime('%H:%M:%S')} {cluster} yellow 1 1 {len(ix) * 5} {len(ix) * 5} 0 0 {len(ix) * 5} 0 - 50.0%\n"
+            return 200, "=^.^=\n/_cat/indices\n/_cat/nodes\n/_cat/health\n"
+        if p in ("_aliases", "_alias") or p == "_stats":
+            return 200, {n: {"aliases": {}} for n in ix}
+        if p == "_bulk" or sub == "_bulk":
+            return self.bulk(body, ix, None if p == "_bulk" else p, sess)
+        if p == "_search" or p == "_all" and sub in ("_search", ""):
+            return self.search(q, ix, list(ix))
+        if p in ("_mapping", "_all", "_mappings"):
+            return 200, {n: self.mapping(d) for n, d in ix.items()}
+        if p == "_count":
+            return 200, {"count": sum(map(len, ix.values()))}
+        if p.startswith("_") and p != "_all":
+            return self.error(400, "illegal_argument_exception", f"request [{q.path}] contains unrecognized parameter")
+        # index level
+        pat = [re.escape(x).replace(r"\*", ".*") for x in p.split(",")[:20] if x.count("*") < 4]
+        names = [n for n in ix if any(re.fullmatch(x, n) for x in pat)]
+        if m == "DELETE" and not sub:
+            sess.log("elasticsearch_index_deleted", kind="attack", index=p, matched=names)
+            for n in names:
+                del ix[n]
+            return (200, {"acknowledged": True}) if names else self.missing(p)
+        if m == "PUT" and not sub:
+            if len(ix) < 200:
+                ix.setdefault(p[:200], {})
+            return 200, {"acknowledged": True, "shards_acknowledged": True, "index": p}
+        if m in ("PUT", "POST") and sub not in ("_search", "_count", "_mapping", "_settings", "_refresh"):
+            d = q.json()
+            if not isinstance(d, dict):
+                return self.error(400, "mapper_parsing_exception", "failed to parse")
+            did = parts[2] if len(parts) > 2 else hashlib.md5(q.body).hexdigest()[:20]
+            store = ix.setdefault(p[:200], {}) if len(ix) < 200 else {}
+            if len(store) < 1000 and len(q.body) < 65536:
+                store[did] = d
+            if re.search(r"bitcoin|btc|ransom|recover|contact", body, re.I):
+                sess.log("ransom_note", kind="attack", index=p, note=body[:4000])
+            return 201, {"_index": p, "_type": sub or "_doc", "_id": did, "_version": 1, "result": "created", "_shards": {"total": 2, "successful": 1, "failed": 0}}
+        if not names:
+            return self.missing(p)
+        if sub == "_search":
+            return self.search(q, ix, names)
+        if sub == "_count":
+            return 200, {"count": sum(len(ix[n]) for n in names)}
+        if len(parts) > 2 and m in ("GET", "HEAD"):
+            doc = ix[names[0]].get(parts[2])
+            return (200 if doc else 404), dict({"_index": names[0], "_type": sub, "_id": parts[2], "found": bool(doc)}, **({"_source": doc} if doc else {}))
+        if len(parts) > 2 and m == "DELETE":
+            ix[names[0]].pop(parts[2], None)
+            return 200, {"_index": names[0], "_id": parts[2], "result": "deleted"}
+        return 200, {n: self.mapping(ix[n]) for n in names}
+
+    def missing(self, p):
+        return self.error(404, "index_not_found_exception", f"no such index [{p}]")
+
+    @staticmethod
+    def mapping(docs):
+        kinds = {bool: "boolean", int: "long", float: "float"}
+        return {"mappings": {"_doc": {"properties": {k: {"type": kinds.get(type(v), "text")} for d in list(docs.values())[:5] for k, v in d.items()}}}}
+
+    def search(self, q, ix, names):
+        b = q.json()
+        b = b if isinstance(b, dict) else {}
         try:
-            self.logger.info(f"Elasticsearch connection from {address[0]}:{address[1]}")
-    
-            while True:
-                request_data = b""
-                content_length = 0
-                headers_done = False
-    
-                while True:
-                    chunk = client_socket.recv(4096)
-                    if not chunk:
-                        return
-                    request_data += chunk
-                    if not headers_done and b"\r\n\r\n" in request_data:
-                        headers, body = request_data.split(b"\r\n\r\n", 1)
-                        headers_done = True
-                        match = re.search(rb"Content-Length: (\d+)", headers)
-                        if match:
-                            content_length = int(match.group(1))
-                    if headers_done and len(body) >= content_length:
-                        break
-    
-                if not request_data:
-                    break
-    
-                http_request = request_data.decode("utf-8", errors="ignore")
-                self.logger.debug(f"Full HTTP request:\n{http_request}")
-                response, query_info = self._process_http_request(http_request, address)
-    
-                if query_info:
-                    queries.append(query_info)
-                    connection_data["data"]["queries"] = queries
-                    
-                    # Log query to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="elasticsearch",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command=f"elasticsearch_query_{query_info.get('method', 'unknown')}_{query_info.get('operation', 'unknown')}",
-                            additional_data=query_info
-                        )
-    
-                client_socket.send(response.encode())
-    
-        except Exception as e:
-            self.logger.error(f"Error handling Elasticsearch client: {e}")
-            connection_data["error"] = str(e)
-            
-            # Log error to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="elasticsearch",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={"error": str(e)}
-                )
-        finally:
-            client_socket.close()
+            size, frm = min(int(q.query.get("size", b.get("size", 10))), 1000), max(0, int(q.query.get("from", b.get("from", 0))))
+        except (TypeError, ValueError):
+            size, frm = 10, 0
+        terms = re.findall(r"[\w@.-]+", q.query.get("q", "").split(":")[-1].lower())
 
-    def _process_http_request(self, http_request: str, address: Tuple[str, int]) -> Tuple[str, Dict[str, Any]]:
-        """
-        Process HTTP request to Elasticsearch API
-        
-        Args:
-            http_request: Raw HTTP request
-            address: Client address tuple (ip, port)
-            
-        Returns:
-            Tuple of (HTTP response, query info dict)
-        """
-        lines = http_request.split("\r\n")
-        request_line = lines[0] if lines else ""
-        self.logger.debug(f"Request line: {request_line}")
-    
-        parts = request_line.split(" ")
-        if len(parts) < 2:
-            # Log malformed request to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="elasticsearch",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="malformed_request",
-                    additional_data={"request_line": request_line}
-                )
-            return self._generate_error_response(400, "Bad Request"), {"error": "Malformed request"}
-    
-        method, raw_path = parts[0], parts[1]
-        path = raw_path.split('?')[0].rstrip("/")
-    
-        body = ""
-        if "\r\n\r\n" in http_request:
-            body = http_request.split("\r\n\r\n", 1)[1]
-    
-        # Determine the operation type for better logging
-        operation = "unknown"
-        if path == "":
-            operation = "root"
-        elif path == "/_cluster/health":
-            operation = "cluster_health"
-        elif path.startswith("/_cat/indices"):
-            operation = "cat_indices"
-        elif path == "/_bulk" and method == "POST":
-            operation = "bulk"
-        elif path == "/_search" and method == "POST":
-            operation = "search_all"
-        elif re.match(r"^/[^/]+/_search$", path) and method == "POST":
-            operation = "search"
-        elif re.match(r"^/[^/]+/_doc$", path) and method == "POST":
-            operation = "insert"
-        elif re.match(r"^/[^/]+$", path) and method == "DELETE":
-            operation = "delete_index"
-        elif re.match(r"^/[^/]+/_mapping$", path):
-            operation = "mapping"
-    
-        query_info = {
-            "timestamp": datetime.datetime.now().isoformat(),
-            "method": method,
-            "path": path,
-            "operation": operation,
-            "body": body if body else None
-        }
-    
-        # Log the query to unified logger with more detailed operation info
-        if self.unified_logger:
-            additional_info = {"operation_details": {}}
-            
-            # Extract more details based on operation type
-            if operation == "search" or operation == "search_all":
-                try:
-                    # Try to parse search query if it's JSON
-                    if body:
-                        search_body = json.loads(body)
-                        if "query" in search_body:
-                            additional_info["operation_details"]["query"] = search_body["query"]
-                        if "sort" in search_body:
-                            additional_info["operation_details"]["sort"] = search_body["sort"]
-                            
-                    # Track index being searched
-                    if operation == "search":
-                        index = path.split('/')[1]
-                        additional_info["operation_details"]["index"] = index
-                except json.JSONDecodeError:
-                    pass
-            
-            elif operation == "insert":
-                try:
-                    if body:
-                        # Try to parse the document being inserted
-                        doc_body = json.loads(body)
-                        # Track index being inserted into
-                        index = path.split('/')[1]
-                        additional_info["operation_details"]["index"] = index
-                        additional_info["operation_details"]["document_keys"] = list(doc_body.keys())
-                except json.JSONDecodeError:
-                    pass
-            
-            elif operation == "delete_index":
-                # Track which index is being deleted
-                index = path.lstrip("/")
-                additional_info["operation_details"]["index"] = index
-            
-            # Update query_info with additional details
-            query_info.update(additional_info)
-    
-        if path == "":
-            return self._handle_root_request(address), query_info
-        elif path == "/_cluster/health":
-            return self._handle_cluster_health(address), query_info
-        elif path.startswith("/_cat/indices"):
-            return self._handle_cat_indices(address), query_info
-        elif path == "/_bulk" and method == "POST":
-            return self._handle_bulk(body, address), query_info
-        elif path == "/_search" and method == "POST":
-            return self._handle_search_all(body, address), query_info
-        elif re.match(r"^/[^/]+/_search$", path) and method == "POST":
-            index = path.split('/')[1]
-            return self._handle_search(index, body, address), query_info
-        elif re.match(r"^/[^/]+/_doc$", path) and method == "POST":
-            index = path.split('/')[1]
-            return self._handle_insert(index, body, address), query_info
-        elif re.match(r"^/[^/]+$", path) and method == "DELETE":
-            index = path.lstrip("/")
-            return self._handle_delete(index, address), query_info
-        elif re.match(r"^/[^/]+/_mapping$", path):
-            index = path.split('/')[1]
-            return self._handle_mapping(index, address), query_info
-        else:
-            # Log unknown endpoint to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="elasticsearch",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="unknown_endpoint",
-                    additional_data={"path": path, "method": method}
-                )
-            return self._generate_error_response(404, f"Endpoint {path} not found"), query_info
+        def values(o, depth=0):
+            if isinstance(o, dict) and depth < 6:
+                for k, v in o.items():
+                    if k not in ("match_all", "size", "from", "boost", "operator", "default_operator"):
+                        yield from values(v, depth + 1)
+            elif isinstance(o, list) and depth < 6:
+                for v in o:
+                    yield from values(v, depth + 1)
+            elif isinstance(o, str):
+                yield o.lower().strip("*")
+        terms += [t for t in values(b.get("query", {})) if t]
+        hits = [(n, i, d) for n in names for i, d in ix[n].items() if not terms or any(t in json.dumps(d).lower() for t in terms)]
+        return 200, {"took": 3, "timed_out": False, "_shards": {"total": 5 * len(names), "successful": 5 * len(names), "skipped": 0, "failed": 0},
+                     "hits": {"total": len(hits), "max_score": 1.0 if hits else None, "hits": [{"_index": n, "_type": "_doc", "_id": i, "_score": 1.0, "_source": d} for n, i, d in hits[frm:frm + size]]}}
 
-    def _handle_root_request(self, address: Tuple[str, int]) -> str:
-        """Handle root endpoint request"""
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="elasticsearch",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="elasticsearch_root",
-                additional_data={
-                    "version": self.server_version,
-                    "cluster_name": self.cluster_name
-                }
-            )
-            
-        body = json.dumps({
-            "name": "node-1",
-            "cluster_name": self.cluster_name,
-            "cluster_uuid": "uuid123456",
-            "version": {
-                "number": self.server_version,
-                "build_flavor": "default",
-                "build_type": "tar",
-                "build_hash": "fakehash",
-                "build_date": "2024-01-01T00:00:00Z",
-                "build_snapshot": False,
-                "lucene_version": "7.7.0"
-            },
-            "tagline": "You Know, for Search"
-        })
-        return self._generate_http_response(200, "OK", body)
-
-    def _handle_cluster_health(self) -> str:
-        body = json.dumps({
-            "cluster_name": self.cluster_name,
-            "status": "green",
-            "timed_out": False,
-            "number_of_nodes": 3,
-            "active_shards": 10
-        })
-        return self._generate_http_response(200, "OK", body)
-
-    def _handle_cat_indices(self) -> str:
-        header = "health status index uuid pri rep docs.count docs.deleted store.size pri.store.size"
-        lines = [header]
-        for index in self.indices:
-            lines.append(f"green open {index} uuid123 1 1 {random.randint(10,100)} 0 {random.randint(1,10)}kb {random.randint(1,5)}kb")
-        return self._generate_http_response(200, "OK", "\n".join(lines), content_type="text/plain")
-
-    def _handle_search(self, index: str, body: str, address: Tuple[str, int]) -> str:
-        """Handle search request for a specific index"""
-        # Parse the search body if possible
-        search_details = {}
-        try:
-            if body:
-                search_body = json.loads(body)
-                search_details = search_body
-        except json.JSONDecodeError:
-            search_details = {"error": "Invalid JSON in search body"}
-        
-        # Log to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="elasticsearch",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="elasticsearch_search",
-                additional_data={
-                    "index": index,
-                    "search_body": search_details
-                }
-            )
-        
-        hits = self.fake_data.get(index, [])
-        response = {
-            "took": random.randint(10, 50),
-            "hits": {
-                "total": len(hits),
-                "max_score": 1.0,
-                "hits": [
-                    {"_index": index, "_type": "_doc", "_id": doc["_id"], "_score": 1.0, "_source": {k: v for k, v in doc.items() if k != "_id"}}
-                    for doc in hits
-                ]
-            }
-        }
-        return self._generate_http_response(200, "OK", json.dumps(response))
-
-    def _handle_search_all(self, body: str) -> str:
-        all_hits = []
-        for index, docs in self.fake_data.items():
-            for doc in docs:
-                all_hits.append({
-                    "_index": index, "_type": "_doc", "_id": doc["_id"], "_score": 1.0,
-                    "_source": {k: v for k, v in doc.items() if k != "_id"}
-                })
-        response = {
-            "took": random.randint(10, 50),
-            "hits": {"total": len(all_hits), "max_score": 1.0, "hits": all_hits}
-        }
-        return self._generate_http_response(200, "OK", json.dumps(response))
-
-    def _handle_insert(self, index: str, body: str) -> str:
-        fake_id = str(random.randint(1000, 9999))
-        response = {
-            "_index": index,
-            "_type": "_doc",
-            "_id": fake_id,
-            "_version": 1,
-            "result": "created",
-            "_shards": {"total": 2, "successful": 1, "failed": 0}
-        }
-        return self._generate_http_response(201, "Created", json.dumps(response))
-
-    def _handle_delete(self, index: str, address: Tuple[str, int]) -> str:
-        """Handle delete index request"""
-        # Log sensitive operation to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="elasticsearch",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="elasticsearch_delete_index",
-                additional_data={
-                    "index": index,
-                    "sensitive_operation": True
-                }
-            )
-        
-        return self._generate_http_response(200, "OK", json.dumps({"acknowledged": True}))
-
-    def _handle_mapping(self, index: str) -> str:
-        response = {
-            index: {
-                "mappings": {
-                    "properties": {
-                        "username": {"type": "text"},
-                        "email": {"type": "keyword"},
-                        "admin": {"type": "boolean"}
-                    }
-                }
-            }
-        }
-        return self._generate_http_response(200, "OK", json.dumps(response))
-
-    def _handle_bulk(self, body: str) -> str:
-        items = [{"index": {"_index": "bulk-index", "_id": str(i), "status": 201}} for i in range(3)]
-        response = {"took": random.randint(5, 50), "errors": False, "items": items}
-        return self._generate_http_response(200, "OK", json.dumps(response))
-
-    def _generate_http_response(self, status_code: int, status_text: str, body: str, content_type: str = "application/json") -> str:
-        headers = [
-            f"HTTP/1.1 {status_code} {status_text}",
-            f"Content-Type: {content_type}",
-            f"Content-Length: {len(body)}",
-            f"Date: {datetime.datetime.utcnow().strftime('%a, %d %b %Y %H:%M:%S GMT')}",
-            "Connection: close"
-        ]
-        return "\r\n".join(headers) + "\r\n\r\n" + body
-
-    def _generate_error_response(self, status_code: int, msg: str) -> str:
-        return self._generate_http_response(
-            status_code,
-            "Error",
-            json.dumps({"error": {"reason": msg}, "status": status_code})
-        )
-
-    def start(self) -> None:
-        """Start the Elasticsearch service"""
-        try:
-            self.sock.bind((self.host, self.port))
-            self.sock.listen(5)
-            self.running = True
-            
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="elasticsearch",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="service_start",
-                    additional_data={"port": self.port}
-                )
-            
-            self.logger.info(f"Elasticsearch honeypot started on port {self.port}")
-            
-            while self.running:
-                try:
-                    client, addr = self.sock.accept()
-                    
-                    # Set a timeout for the client socket
-                    client.settimeout(self.config["resource_limits"]["connection_timeout"])
-                    
-                    # Check if we've reached the maximum connections
-                    if self.connection_count >= self.config["network"]["max_connections"]:
-                        self.logger.warning(f"Maximum connections reached, dropping connection from {addr[0]}")
-                        client.close()
-                        continue
-                    
-                    # Increment connection counters
-                    self.connection_count += 1
-                    self._increment_ip_counter(addr[0])
-                    
-                    # Log the connection
-                    self.logger.info(f"Connection from {addr[0]}:{addr[1]} to Elasticsearch service")
-                    
-                    # Start a new thread to handle the client
-                    client_handler = threading.Thread(
-                        target=self._handle_client_wrapper,
-                        args=(client, addr)
-                    )
-                    client_handler.daemon = True
-                    client_handler.start()
-                    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="elasticsearch",
-                            attacker_ip="error",
-                            attacker_port=0,
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    self.logger.error(f"Error accepting connection: {e}")
-                    
-        except Exception as e:
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="elasticsearch",
-                    attacker_ip="error",
-                    attacker_port=0,
-                    command="service_error",
-                    additional_data={"error": str(e)}
-                )
-            self.logger.error(f"Error starting Elasticsearch service: {e}")
-        finally:
-            if self.sock:
-                self.sock.close()
+    def bulk(self, body, ix, default, sess):
+        items, lines, i = [], body.split("\n")[:2000], 0
+        while i < len(lines):
+            try:
+                op, meta = next(iter(json.loads(lines[i]).items()))
+                n, did = str(meta.get("_index") or default)[:200], str(meta.get("_id") or len(items) + 1)
+                if op == "delete":
+                    ix.get(n, {}).pop(did, None)
+                else:
+                    i += 1
+                    d = json.loads(lines[i])
+                    if isinstance(d, dict) and len(ix) < 200 and len(ix.setdefault(n, {})) < 1000 and len(lines[i]) < 65536:
+                        ix[n][did] = d
+                items.append({op: {"_index": n, "_type": "_doc", "_id": did, "status": 201, "result": "created"}})
+            except (ValueError, AttributeError, StopIteration, IndexError, RecursionError):
+                pass
+            i += 1
+        return 200, {"took": 7, "errors": False, "items": items}

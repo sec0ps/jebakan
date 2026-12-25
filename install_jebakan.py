@@ -34,8 +34,8 @@ Installer script for the Jebakan Honeypot System
 This script:
 1. Creates a dedicated jebakan user and group
 2. Creates the /opt/jebakan directory
-3. Moves all program files to /opt/jebakan
-4. Installs all required Python dependencies
+3. Copies all program files to /opt/jebakan
+4. Builds a private virtual environment there
 """
 
 import os
@@ -83,6 +83,7 @@ def install_jebakan():
     
     logger.info("Installation completed successfully")
     print("\nJebakan Honeypot has been installed to /opt/jebakan")
+    print("The console password is printed above. It is shown once.")
     print("To start the service, run: sudo systemctl start jebakan")
     print("To enable at boot: sudo systemctl enable jebakan")
 
@@ -155,8 +156,8 @@ def copy_program_files():
         '*.pyo', 
         '*.log',
         'venv',
+        '.venv',
         'env',
-#        '.git',
         '.idea',
         '.vscode'
     ]
@@ -167,7 +168,14 @@ def copy_program_files():
                 if f == pattern or (pattern.startswith('*') and f.endswith(pattern[1:]))]
     
     # Copy files
+    if os.path.realpath(current_dir) == os.path.realpath(INSTALL_DIR):
+        logger.error("Run the installer from the source folder, not from the installation directory")
+        sys.exit(1)
     for item in os.listdir(current_dir):
+        # Runtime state belongs to each deployment. Copying it would overwrite an existing
+        # installation's settings and carry a test run's captures into production.
+        if item in ('.venv', 'venv', 'env', '__pycache__', 'config', 'data', 'logs'):
+            continue
         src = os.path.join(current_dir, item)
         dst = os.path.join(INSTALL_DIR, item)
         
@@ -208,32 +216,12 @@ def create_log_directory():
     logger.info("Created and configured logs directory")
 
 def install_dependencies():
-    """Install required Python dependencies from requirements.txt"""
-    logger.info("Installing Python dependencies from requirements.txt...")
-    
-    # Look for requirements.txt in the installation directory now
-    requirements_file = os.path.join(INSTALL_DIR, "requirements.txt")
-    
-    # Check if requirements.txt exists
-    if not os.path.isfile(requirements_file):
-        logger.error("requirements.txt file not found in the installation directory")
-        logger.error("Please create a requirements.txt file with your dependencies")
-        sys.exit(1)
-    
-    try:
-        # Make sure pip is up to date
-        logger.info("Upgrading pip...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "pip"], 
-                       check=True)
-        
-        # Install dependencies from requirements.txt
-        logger.info(f"Installing dependencies from {requirements_file}...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "-r", requirements_file], 
-                      check=True)
-            
-        logger.info("All dependencies installed successfully")
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Failed to install dependencies: {e}")
+    """Build the private virtual environment and configuration as the service user"""
+    logger.info("Building the virtual environment...")
+    result = subprocess.run(["runuser", "-u", USER_NAME, "--", "python3",
+                             os.path.join(INSTALL_DIR, "jebakan.py"), "--setup-only"], cwd=INSTALL_DIR)
+    if result.returncode != 0:
+        logger.error("Setup failed; see the output above")
         sys.exit(1)
 
 def uninstall_jebakan():
@@ -310,9 +298,17 @@ Type=simple
 User=jebakan
 Group=jebakan
 WorkingDirectory=/opt/jebakan
-ExecStart=/usr/bin/python3 /opt/jebakan/jebakan.py -d
+ExecStart=/usr/bin/python3 /opt/jebakan/jebakan.py
 Restart=on-failure
 RestartSec=5s
+# Lets the unprivileged service user listen on real ports such as 22 and 80
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/jebakan
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
@@ -329,7 +325,7 @@ WantedBy=multi-user.target
     try:
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         logger.info("Reloaded systemd daemon")
-    except subprocess.CalledProcessError as e:
+    except (OSError, subprocess.CalledProcessError) as e:
         logger.warning(f"Failed to reload systemd: {e}")
 
 def main():

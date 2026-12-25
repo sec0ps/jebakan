@@ -29,743 +29,288 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-MySQL service emulator for the honeypot system
+MySQL: wire protocol with verified native-password logins, a working query engine, and the
+file-write and UDF paths attackers use to turn a database login into a shell.
 """
 
-import socket
-import threading
-import logging
-import datetime
-import json
-import os
-import time
-import struct
 import hashlib
-import random
-from typing import Dict, List, Any, Tuple, Optional
+import os
+import re
+import struct
 
+from core.fakesql import FakeDB, Result, SQLError
+from core.vfs import FSError
 from services.base_service import BaseService
 
+CAPS = 0x1 | 0x2 | 0x4 | 0x8 | 0x200 | 0x2000 | 0x8000 | 0x10000 | 0x20000 | 0x80000    # no SSL, no LOCAL INFILE
+
+
+def lenenc(n):
+    return bytes([n]) if n < 251 else b"\xfc" + struct.pack("<H", n) if n < 65536 else b"\xfd" + struct.pack("<I", n)[:3]
+
+
+def lstr(s):
+    b = s if isinstance(s, bytes) else str(s).encode("utf-8", "replace")
+    return lenenc(len(b)) + b
+
+
 class MySQLService(BaseService):
-    """MySQL service emulator for the honeypot"""
+    name = "mysql"
+    conn_id = 40
 
-    def __init__(self, host: str, port: int, config: Dict[str, Any], unified_logger=None):
-        """
-        Initialize the MySQL service
-    
-        Args:
-            host: Host IP to bind to
-            port: Port to listen on
-            config: Global configuration dictionary
-            unified_logger: Unified logger instance for centralized logging
-        """
-        super().__init__(host, port, config, "mysql")
-    
-        # Store unified logger instance
-        self.unified_logger = unified_logger
-    
-        # MySQL specific configurations
-        self.server_version = self.service_config.get("server_version", "5.7.34-log")
-        self.protocol_version = 10
-        self.connection_id = 0
-        self.auth_plugin = "mysql_native_password"
-    
-        # Generate proper length salt for authentication (20 bytes total: 8 + 12)
-        self.salt = os.urandom(8) + os.urandom(12)
+    def handle(self, sock, sess):
+        MySQLConn(self, sock, sess).run()
 
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int],
-                     connection_data: Dict[str, Any]) -> None:
-        """
-        Handle a client connection to the MySQL service
-    
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        # Increment connection ID
-        self.connection_id += 1
-        connection_id = self.connection_id
-    
-        # Record initial connection timestamp
-        connection_data["data"]["connection_time"] = datetime.datetime.now().isoformat()
-        
-        # Log connection attempt to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="mysql",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="connection_attempt",
-                additional_data={
-                    "connection_id": connection_id,
-                    "timestamp": datetime.datetime.now().isoformat()
-                }
-            )
-    
+
+class MySQLConn:
+    def __init__(self, svc, sock, sess):
+        self.s, self.sock, self.sess, self.seq = svc, sock, sess, 0
+        with svc.lock:
+            MySQLService.conn_id += 1
+            self.cid = MySQLService.conn_id
+        self.sh, self.udf = None, False
+
+    # --- packets ------------------------------------------------------------
+    def send(self, *payloads):
+        out = b""
+        for p in payloads:
+            out += struct.pack("<I", len(p))[:3] + bytes([self.seq]) + p
+            self.seq = (self.seq + 1) & 255
+        self.sock.sendall(out)
+
+    def recv(self):
+        h = self.s.recvn(self.sock, 4)
+        self.seq = (h[3] + 1) & 255
+        return self.s.recvn(self.sock, int.from_bytes(h[:3], "little"), 4 << 20)
+
+    def ok(self, affected=0):
+        self.send(b"\0" + lenenc(affected) + b"\0" + struct.pack("<HH", 2, 0))
+
+    def err(self, code, state, msg):
+        self.send(b"\xff" + struct.pack("<H", code) + b"#" + state.encode() + msg.encode("utf-8", "replace")[:500])
+
+    def rows(self, r):
+        if r.cols is None:
+            return self.ok(r.affected)
+        eof = b"\xfe" + struct.pack("<HH", 0, 2)
+        num = [all(isinstance(x[i], int) or x[i] is None for x in r.rows) and bool(r.rows) for i in range(len(r.cols))]
+        cols = [lstr("def") + lstr("") * 3 + lstr(c) * 2 + b"\x0c" + struct.pack("<HIBHB", 33, 1024, 8 if num[i] else 253, 0, 0) + b"\0\0" for i, c in enumerate(r.cols)]
+        data = [b"".join(b"\xfb" if v is None else lstr(v) for v in row) for row in r.rows]
+        self.send(lenenc(len(r.cols)), *cols, eof, *data, eof)
+
+    # --- login --------------------------------------------------------------
+    def run(self):
+        salt = bytes(b % 94 + 33 for b in os.urandom(20))
+        self.send(b"\x0a" + self.s.sc["server_version"].encode() + b"\0" + struct.pack("<I", self.cid) + salt[:8] + b"\0"
+                  + struct.pack("<HBHHB", CAPS & 0xffff, 33, 2, CAPS >> 16, 21) + bytes(10) + salt[8:] + b"\0" + b"mysql_native_password\0")
+        p = self.recv()
+        if len(p) < 33:
+            self.sess.log("mysql_bad_handshake", raw=p[:100].hex())
+            return
+        caps = struct.unpack("<I", p[:4])[0]
+        user, _, rest = p[32:].partition(b"\0")
+        user = user.decode("utf-8", "replace")
+        n = rest[0] if rest else 0
+        resp, rest = rest[1:1 + n], rest[1 + n:]
+        dbname = ""
+        if caps & 8:
+            d, _, rest = rest.partition(b"\0")
+            dbname = d.decode("utf-8", "replace")
+        plugin = rest.split(b"\0")[0].decode("latin1") if caps & 0x80000 else ""
+        if plugin and plugin != "mysql_native_password":            # newer clients default to caching_sha2
+            self.send(b"\xfemysql_native_password\0" + salt + b"\0")
+            resp = self.recv()
+
+        def scramble(pw):
+            if not pw:
+                return b""
+            h1 = hashlib.sha1(pw.encode()).digest()
+            h2 = hashlib.sha1(salt + hashlib.sha1(h1).digest()).digest()
+            return bytes(a ^ b for a, b in zip(h1, h2))
+        pw = "" if not resp else next((c[1] for c in self.s.candidates() if scramble(c[1]) == resp), None)
+        # crackable form for passwords we do not recognise: john/hashcat mysqlna
+        extra = {} if pw is not None else {"hash": f"$mysqlna${salt.hex()}*{resp.hex()}"}
+        if not self.s.login(self.sess, user, pw, **extra):
+            return self.err(1045, "28000", f"Access denied for user '{user}'@'{self.sess.ip}' (using password: {'YES' if resp else 'NO'})")
+        self.user = user
+        self.db = self._database()
         try:
-            # Send server greeting
-            self._send_server_greeting(client_socket)
-            
-            # Log server greeting to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="mysql_greeting_sent",
-                    additional_data={
-                        "connection_id": connection_id,
-                        "server_version": self.server_version
-                    }
-                )
-    
-            # Receive authentication response
-            auth_response = self._receive_packet(client_socket)
-            if not auth_response:
-                return
-    
-            # Parse authentication data
-            username, password = self._parse_auth_packet(auth_response)
-    
-            # Log the authentication attempt
-            auth_data = {
-                "username": username,
-                "password_hash": self._get_password_hash(password) if password else None,
-                "timestamp": datetime.datetime.now().isoformat()
-            }
-    
-            if "auth_attempts" not in connection_data["data"]:
-                connection_data["data"]["auth_attempts"] = []
-    
-            connection_data["data"]["auth_attempts"].append(auth_data)
-    
-            self.logger.info(f"MySQL authentication attempt from {address[0]} with username '{username}'")
-            
-            # Log authentication attempt to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="login_attempt",
-                    additional_data={
-                        "username": username,
-                        "password_hash": self._get_password_hash(password) if password else None,
-                        "connection_id": connection_id
-                    }
-                )
-    
-            # Always allow authentication for honeypot purposes
-            self._send_auth_result(client_socket, True)
-            self.logger.info(f"MySQL authentication successful for user '{username}' from {address[0]}")
-            
-            # Log successful authentication to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="login_success",
-                    additional_data={
-                        "username": username,
-                        "connection_id": connection_id
-                    }
-                )
-            
-            # Handle MySQL commands after successful auth
-            self._handle_mysql_commands(client_socket, address, connection_data)
-    
-        except Exception as e:
-            self.logger.error(f"Error handling MySQL client: {e}")
-            connection_data["error"] = str(e)
-            
-            # Log error to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={
-                        "error": str(e),
-                        "connection_id": connection_id
-                    }
-                )
+            self.db.current = dbname if dbname in self.db.names else None
+            self.ok()
+            self.loop()
         finally:
-            client_socket.close()
+            self.db.close()
 
-    def _send_server_greeting(self, client_socket: socket.socket) -> None:
-        """
-        Send MySQL server greeting packet
-    
-        Args:
-            client_socket: Client socket object
-        """
-        data = bytearray()
-    
-        # Protocol version
-        data.append(self.protocol_version)
-    
-        # Server version (null-terminated)
-        data.extend(self.server_version.encode())
-        data.append(0)
-    
-        # Connection ID (4 bytes)
-        data.extend(struct.pack("<I", self.connection_id))
-    
-        # Auth plugin data part 1 (8 bytes)
-        data.extend(self.salt[:8])
-    
-        # Filler byte
-        data.append(0)
-    
-        # Capability flags - lower 2 bytes
-        capabilities = (
-            0x00000001 |  # CLIENT_LONG_PASSWORD
-            0x00000200 |  # CLIENT_PROTOCOL_41
-            0x00008000 |  # CLIENT_SECURE_CONNECTION
-            0x00080000    # CLIENT_PLUGIN_AUTH
-        )
-        data.extend(struct.pack("<H", capabilities & 0xFFFF))
-    
-        # Character set
-        data.append(33)  # utf8_general_ci
-    
-        # Status flags (2 bytes)
-        data.extend(struct.pack("<H", 2))  # SERVER_STATUS_AUTOCOMMIT
-    
-        # Capability flags upper 2 bytes
-        data.extend(struct.pack("<H", (capabilities >> 16) & 0xFFFF))
-    
-        # Length of auth plugin data (must be 21 for mysql_native_password)
-        data.append(21)
-    
-        # Reserved (10 bytes of 0)
-        data.extend(bytes(10))
-    
-        # Auth plugin data part 2 (remaining 12 bytes + null terminator)
-        data.extend(self.salt[8:20])
-        data.append(0)  # Null terminator
-    
-        # Auth plugin name (null-terminated)
-        data.extend(self.auth_plugin.encode())
-        data.append(0)
-    
-        # Send packet
-        self._send_packet(client_socket, data, 0)  # Sequence ID 0
+    def _database(self):
+        c = self.s
+        v = {"version": c.sc["server_version"], "version_comment": "(Ubuntu)", "version_compile_os": "Linux", "version_compile_machine": "x86_64",
+             "hostname": c.config["deception"]["system_info"]["hostname"], "datadir": "/var/lib/mysql/", "basedir": "/usr/", "port": "3306",
+             "secure_file_priv": "", "plugin_dir": "/usr/lib/mysql/plugin/", "autocommit": "1", "sql_mode": "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES",
+             "max_allowed_packet": "16777216", "character_set_client": "utf8", "character_set_connection": "utf8", "character_set_results": "utf8",
+             "character_set_server": "latin1", "collation_server": "latin1_swedish_ci", "collation_connection": "utf8_general_ci", "init_connect": "",
+             "interactive_timeout": "28800", "wait_timeout": "28800", "license": "GPL", "lower_case_table_names": "0", "net_write_timeout": "60",
+             "performance_schema": "0", "query_cache_size": "16777216", "query_cache_type": "OFF", "system_time_zone": "UTC", "time_zone": "SYSTEM",
+             "tx_isolation": "REPEATABLE-READ", "transaction_isolation": "REPEATABLE-READ", "auto_increment_increment": "1", "local_infile": "ON", "general_log": "OFF"}
+        who = f"{self.user}@{self.sess.ip}"
 
-    def _parse_auth_packet(self, packet: bytes) -> Tuple[str, Optional[bytes]]:
-        """
-        Parse authentication packet from client
-
-        Args:
-            packet: Raw packet data
-
-        Returns:
-            Tuple of (username, password) where password may be None
-        """
-        try:
-            # Skip capability flags (4 bytes), max packet size (4 bytes), and character set (1 byte)
-            pos = 9
-
-            # Skip reserved bytes (23 bytes)
-            pos += 23
-
-            # Extract username (null-terminated string)
-            username_end = packet.find(b'\0', pos)
-            username = packet[pos:username_end].decode('utf-8', errors='ignore')
-            pos = username_end + 1
-
-            # Extract password hash if present
-            password = None
-            if pos < len(packet):
-                # Get length of password hash
-                auth_len = packet[pos]
-                pos += 1
-
-                if auth_len > 0 and pos + auth_len <= len(packet):
-                    password = packet[pos:pos + auth_len]
-
-            return username, password
-
-        except Exception as e:
-            self.logger.error(f"Error parsing auth packet: {e}")
-            return "", None
-
-    def _send_auth_result(self, client_socket: socket.socket, success: bool, message: str = "") -> None:
-        """
-        Send authentication result packet
-    
-        Args:
-            client_socket: Client socket object
-            success: True if authentication was successful, False otherwise
-            message: Error message (only for failed auth)
-        """
-        if success:
-            # Send OK packet
-            data = bytearray()
-            data.append(0x00)  # OK packet header
-            data.append(0x00)  # Affected rows (0)
-            data.append(0x00)  # Last insert ID (0)
-            data.extend(struct.pack("<H", 0x0002))  # Server status (autocommit)
-            data.extend(struct.pack("<H", 0))  # Warnings (0)
-            
-            # MySQL 5.7+ expects additional data in the OK packet
-            data.extend(b'')  # Info string (empty)
-    
-            self._send_packet(client_socket, data, 2)  # Sequence ID 2
-        else:
-            # Send error packet
-            data = bytearray()
-            data.append(0xFF)  # Error packet header
-            data.extend(struct.pack("<H", 1045))  # Error code (1045 = access denied)
-            data.append(0x23)  # SQL state marker '#'
-            data.extend(b'28000')  # SQL state
-            data.extend(message.encode())  # Error message
-    
-            self._send_packet(client_socket, data, 2)  # Sequence ID 2
-
-    def _send_packet(self, client_socket: socket.socket, data: bytes, sequence_id: int) -> None:
-        """
-        Send a MySQL packet
-
-        Args:
-            client_socket: Client socket object
-            data: Packet data
-            sequence_id: Sequence ID
-        """
-        # Calculate packet length
-        length = len(data)
-
-        # Create packet header (4 bytes: 3 for length, 1 for sequence ID)
-        header = bytearray()
-        header.extend(struct.pack("<I", length)[:3])  # Length (3 bytes)
-        header.append(sequence_id)  # Sequence ID (1 byte)
-
-        # Send packet header and data
-        client_socket.sendall(header + data)
-
-    def _receive_packet(self, client_socket: socket.socket) -> bytes:
-        """
-        Receive a MySQL packet
-
-        Args:
-            client_socket: Client socket object
-
-        Returns:
-            Packet data (without header)
-        """
-        # Receive packet header (4 bytes)
-        header = client_socket.recv(4)
-        if len(header) < 4:
-            return b""
-
-        # Parse packet length (first 3 bytes)
-        length = struct.unpack("<I", header[:3] + b'\x00')[0]
-
-        # Receive packet data
-        data = b""
-        while len(data) < length:
-            chunk = client_socket.recv(length - len(data))
-            if not chunk:
-                break
-            data += chunk
-
-        return data
-
-    def _get_password_hash(self, password: bytes) -> str:
-        """
-        Convert password hash to hex string for logging
-
-        Args:
-            password: Raw password hash
-
-        Returns:
-            Hex representation of password hash
-        """
-        return password.hex() if password else ""
-    
-    def _send_query_result(self, client_socket: socket.socket, rows: List[List[str]], columns: List[str]) -> None:
-        """
-        Send a query result set to the client
-        """
-        # Column count packet
-        col_count = bytearray()
-        col_count.append(len(columns))
-        self._send_packet(client_socket, col_count, 1)
-        
-        # Column definitions
-        for i, col_name in enumerate(columns):
-            col_def = bytearray()
-            # Catalog (lenenc string)
-            col_def.append(3)
-            col_def.extend(b'def')
-            # Schema (lenenc string)
-            col_def.append(0)
-            # Table (lenenc string)
-            col_def.append(0)
-            # Original table (lenenc string)
-            col_def.append(0)
-            # Name (lenenc string)
-            col_def.append(len(col_name))
-            col_def.extend(col_name.encode())
-            # Original name (lenenc string)
-            col_def.append(len(col_name))
-            col_def.extend(col_name.encode())
-            # Next length (always 0x0c)
-            col_def.append(0x0c)
-            # Character set (utf8)
-            col_def.extend(struct.pack("<H", 33))
-            # Column length
-            col_def.extend(struct.pack("<I", 255))
-            # Column type (VARCHAR)
-            col_def.append(253)
-            # Flags
-            col_def.extend(struct.pack("<H", 0))
-            # Decimals
-            col_def.append(0)
-            # Filler
-            col_def.extend(b'\x00\x00')
-            
-            self._send_packet(client_socket, col_def, i+2)
-        
-        # EOF packet
-        eof = bytearray()
-        eof.append(0xFE)  # EOF header
-        eof.extend(struct.pack("<H", 0))  # Warnings
-        eof.extend(struct.pack("<H", 0x0002))  # Server status
-        self._send_packet(client_socket, eof, len(columns)+2)
-        
-        # Row data
-        for i, row in enumerate(rows):
-            row_data = bytearray()
-            for value in row:
-                if value is None:
-                    row_data.append(0xFB)  # NULL
-                else:
-                    value_bytes = str(value).encode()
-                    if len(value_bytes) < 251:
-                        row_data.append(len(value_bytes))
-                    else:
-                        row_data.append(0xFC)
-                        row_data.extend(struct.pack("<H", len(value_bytes)))
-                    row_data.extend(value_bytes)
-            self._send_packet(client_socket, row_data, len(columns)+3+i)
-        
-        # EOF packet
-        eof = bytearray()
-        eof.append(0xFE)  # EOF header
-        eof.extend(struct.pack("<H", 0))  # Warnings
-        eof.extend(struct.pack("<H", 0x0002))  # Server status
-        self._send_packet(client_socket, eof, len(columns)+3+len(rows))
-
-    def _handle_mysql_commands(self, client_socket: socket.socket, address: Tuple[str, int],
-                              connection_data: Dict[str, Any]) -> None:
-        """
-        Handle MySQL commands after successful authentication
-        
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        while True:
+        def load(p):
             try:
-                cmd_packet = self._receive_packet(client_socket)
-                if not cmd_packet:
-                    break
-                    
-                # Parse command type
-                cmd_type = cmd_packet[0]
-                
-                if cmd_type == 0x03:  # COM_QUERY
-                    query = cmd_packet[1:].decode('utf-8', errors='ignore')
-                    self.logger.info(f"MySQL query from {address[0]}: {query}")
-                    
-                    # Store query in connection data
-                    if "queries" not in connection_data["data"]:
-                        connection_data["data"]["queries"] = []
-                    connection_data["data"]["queries"].append({
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "query": query
-                    })
-                    
-                    # Log query to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="mysql",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="mysql_query",
-                            additional_data={
-                                "query": query,
-                                "timestamp": datetime.datetime.now().isoformat()
-                            }
-                        )
-                    
-                    # Check for sensitive queries and log them specially
-                    lower_query = query.lower()
-                    if "password" in lower_query or "authentication_string" in lower_query or "user" in lower_query:
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="mysql",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="sensitive_query",
-                                additional_data={
-                                    "query": query,
-                                    "sensitivity": "high",
-                                    "reason": "password_access"
-                                }
-                            )
-                    
-                    # Handle specific queries for hashdump
-                    if "@@version" in query.lower():
-                        self._send_query_result(client_socket, [["5.7.34-log"]], ["@@version"])
-                    elif "select user,authentication_string from mysql.user" in query.lower():
-                        # Modern MySQL (5.7+) uses authentication_string
-                        columns = ["user", "authentication_string"]
-                        rows = [
-                            ["root", "*81F5E21E35407D884A6CD4A731AEBFB6AF209E1B"],  # hash for 'root'
-                            ["admin", "*4ACFE3202A5FF5CF467898FC58AAB1D615029441"],  # hash for 'admin'
-                            ["backup", "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"],  # hash for '123456'
-                            ["developer", "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19"],  # hash for 'password'
-                            ["web", "*97E7471D816A37E38510728AEA47440F9C6E2585"],  # hash for 'web123'
-                            ["dbadmin", "*E6CC90B878B948C35E92B003C792C46C58C4AF40"],  # hash for 'qwerty'
-                            ["finance", "*2AC9CB7DC02B3C0083EB70898E549B63"],  # hash for 'money'
-                        ]
-                        self._send_query_result(client_socket, rows, columns)
-                        
-                        # Log password hash dump to unified logger
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="mysql",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="password_hash_dump",
-                                additional_data={
-                                    "query": query,
-                                    "users_count": len(rows)
-                                }
-                            )
-                    elif "select user,password from mysql.user" in query.lower():
-                        # Legacy MySQL uses password column
-                        columns = ["user", "password"]
-                        rows = [
-                            ["root", "*81F5E21E35407D884A6CD4A731AEBFB6AF209E1B"],  # hash for 'root'
-                            ["admin", "*4ACFE3202A5FF5CF467898FC58AAB1D615029441"],  # hash for 'admin'
-                            ["backup", "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"],  # hash for '123456'
-                            ["developer", "*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19"],  # hash for 'password'
-                            ["web", "*97E7471D816A37E38510728AEA47440F9C6E2585"],  # hash for 'web123'
-                        ]
-                        self._send_query_result(client_socket, rows, columns)
-                        
-                        # Log password hash dump to unified logger
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="mysql",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="password_hash_dump",
-                                additional_data={
-                                    "query": query,
-                                    "users_count": len(rows)
-                                }
-                            )
-                    elif "show databases" in query.lower():
-                        databases = [
-                            ["information_schema"], 
-                            ["mysql"], 
-                            ["performance_schema"], 
-                            ["sys"],
-                            ["production"], 
-                            ["wordpress"],
-                            ["customers"],
-                            ["finance"],
-                            ["hr"]
-                        ]
-                        self._send_query_result(client_socket, databases, ["Database"])
-                        
-                        # Log database enumeration to unified logger
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="mysql",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="database_enumeration",
-                                additional_data={
-                                    "databases": [db[0] for db in databases]
-                                }
-                            )
-                    elif "show tables" in query.lower():
-                        tables = [
-                            ["users"], 
-                            ["credentials"], 
-                            ["payments"], 
-                            ["accounts"],
-                            ["sensitive_data"]
-                        ]
-                        self._send_query_result(client_socket, tables, ["Tables_in_mysql"])
-                        
-                        # Log table enumeration to unified logger
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="mysql",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="table_enumeration",
-                                additional_data={
-                                    "tables": [table[0] for table in tables]
-                                }
-                            )
-                    elif "select" in query.lower() and "from" in query.lower():
-                        # Generic select query - send empty result
-                        self._send_query_result(client_socket, [], ["column1"])
-                    else:
-                        # Send OK packet for other queries
-                        self._send_ok_packet(client_socket)
-                        
-                elif cmd_type == 0x01:  # COM_QUIT
-                    # Log quit command to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="mysql",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="mysql_quit",
-                            additional_data={
-                                "timestamp": datetime.datetime.now().isoformat()
-                            }
-                        )
-                    break
-                elif cmd_type == 0x02:  # COM_INIT_DB
-                    db_name = cmd_packet[1:].decode('utf-8', errors='ignore')
-                    # Log database initialization to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="mysql",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="mysql_init_db",
-                            additional_data={
-                                "database": db_name
-                            }
-                        )
-                    self._send_ok_packet(client_socket)
-                else:
-                    # Log unknown command to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="mysql",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="mysql_unknown_command",
-                            additional_data={
-                                "command_type": cmd_type,
-                                "raw_data": cmd_packet.hex()[:100]  # First 100 chars to avoid bloat
-                            }
-                        )
-                    # Send OK packet for unknown commands
-                    self._send_ok_packet(client_socket)
-                    
-            except Exception as e:
-                self.logger.error(f"Error handling MySQL command: {e}")
-                # Log error to unified logger
-                if self.unified_logger:
-                    self.unified_logger.log_attack(
-                        service="mysql",
-                        attacker_ip=address[0],
-                        attacker_port=address[1],
-                        command="error",
-                        additional_data={
-                            "error": str(e),
-                            "context": "command_handling"
-                        }
-                    )
-                break
-    
-    def _send_ok_packet(self, client_socket: socket.socket, sequence_id: int = 1) -> None:
-        """
-        Send an OK packet to the client
-        """
-        data = bytearray()
-        data.append(0x00)  # OK packet header
-        data.append(0x00)  # Affected rows
-        data.append(0x00)  # Last insert ID
-        data.extend(struct.pack("<H", 0x0002))  # Server status
-        data.extend(struct.pack("<H", 0))  # Warnings
-        self._send_packet(client_socket, data, sequence_id)
+                self.sh._touch_bait(self.sh.path(p))
+                self.sess.log("mysql_load_file", kind="attack", file=p)
+                return self.sh.fs.read(self.sh.fs.norm(p)).decode("latin1")
+            except FSError:
+                return None
 
-    def start(self) -> None:
-        """Start the MySQL service"""
+        def sysexec(cmd):
+            if not self.udf:
+                return None
+            self.sess.command(str(cmd))
+            return self.sh.run(str(cmd), log=False)
+        fs = c.fs(self.sess)
+        fs.users.setdefault("mysql", 112)
+        self.sh = c.shell(self.sess, "mysql")
+        self.sh.cwd = "/var/lib/mysql"
+        return FakeDB(c.config["deception"]["seed"], ["information_schema", "mysql", "finance", "hr", "portal", "wordpress"], v, {
+            "version": (0, lambda: v["version"]), "user": (0, lambda: who), "system_user": (0, lambda: who), "session_user": (0, lambda: who),
+            "mysql_current_user": (0, lambda: f"{self.user}@%"), "connection_id": (0, lambda: self.cid), "load_file": (1, load),
+            "sys_exec": (1, lambda c: 0 if sysexec(c) is not None else None), "sys_eval": (1, sysexec)})
+
+    # --- commands -----------------------------------------------------------
+    def loop(self):
+        while True:
+            p = self.recv()
+            op, arg = p[0] if p else 1, p[1:]
+            if op == 1:
+                return
+            if op == 3:
+                self.query(arg.decode("utf-8", "replace"))
+            elif op == 2:
+                self.query("USE `" + arg.decode("utf-8", "replace") + "`")
+            elif op == 14:
+                self.ok()
+            elif op == 4:
+                self.send(b"\xfe" + struct.pack("<HH", 0, 2))
+            else:
+                self.sess.log("mysql_unsupported_command", opcode=op)
+                self.err(1047, "08S01", "Unknown command")
+
+    def query(self, raw):
+        self.sess.command(raw[:8000], "mysql_query")
+        q = re.sub(r"/\*!\d*(.*?)\*/", r"\1", raw, flags=re.S)
+        q = re.sub(r"/\*.*?\*/", " ", q, flags=re.S)
+        q = re.sub(r"(^|\s)(#|-- )[^\n]*", " ", q).strip().rstrip(";").strip()
         try:
-            self.sock.bind((self.host, self.port))
-            self.sock.listen(5)
-            self.running = True
-            
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="service_start",
-                    additional_data={"port": self.port}
-                )
-            
-            self.logger.info(f"MySQL honeypot started on port {self.port}")
-            
-            while self.running:
-                try:
-                    client, addr = self.sock.accept()
-                    
-                    # Set a timeout for the client socket
-                    client.settimeout(self.config["resource_limits"]["connection_timeout"])
-                    
-                    # Check if we've reached the maximum connections
-                    if self.connection_count >= self.config["network"]["max_connections"]:
-                        self.logger.warning(f"Maximum connections reached, dropping connection from {addr[0]}")
-                        client.close()
-                        continue
-                    
-                    # Increment connection counters
-                    self.connection_count += 1
-                    self._increment_ip_counter(addr[0])
-                    
-                    # Log the connection
-                    self.logger.info(f"Connection from {addr[0]}:{addr[1]} to MySQL service")
-                    
-                    # Start a new thread to handle the client
-                    client_handler = threading.Thread(
-                        target=self._handle_client_wrapper,
-                        args=(client, addr)
-                    )
-                    client_handler.daemon = True
-                    client_handler.start()
-                    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="mysql",
-                            attacker_ip="error",
-                            attacker_port=0,
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    self.logger.error(f"Error accepting connection: {e}")
-                    
-        except Exception as e:
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="mysql",
-                    attacker_ip="error",
-                    attacker_port=0,
-                    command="service_error",
-                    additional_data={"error": str(e)}
-                )
-            self.logger.error(f"Error starting MySQL service: {e}")
-        finally:
-            if self.sock:
-                self.sock.close()
+            self.rows(self.run_query(q))
+        except SQLError as e:
+            k, m = e.code, str(e)
+            db = self.db.current or "mysql"
+            self.err(*{"table": (1146, "42S02", f"Table '{m if '.' in m else db + '.' + m}' doesn't exist"),
+                       "column": (1054, "42S22", f"Unknown column '{m}' in 'field list'"),
+                       "function": (1305, "42000", f"FUNCTION {db}.{m} does not exist"),
+                       "database": (1049, "42000", f"Unknown database '{m}'"),
+                       "readonly": (1290, "HY000", "The MySQL server is running with the --read-only option so it cannot execute this statement"),
+                       "file": (1, "HY000", f"Can't create/write to file '{m}' (Errcode: 13 - Permission denied)"),
+                       "interrupted": (1317, "70100", "Query execution was interrupted")}.get(
+                k, (1064, "42000", f"You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{m[:80]}' at line 1")))
+
+    def run_query(self, q):
+        low, db = q.lower(), self.db
+        if not q:
+            raise SQLError("syntax", "")
+        verb = low.split(None, 1)[0]
+        if verb in ("insert", "update", "delete", "drop", "create", "alter", "truncate", "replace", "grant", "revoke", "load") and self.s.level != "high":
+            raise SQLError("readonly", "")
+        if verb in ("drop", "delete", "truncate"):
+            self.sess.log("mysql_destructive_query", kind="attack", query=q[:4000])
+        if verb == "use":
+            n = q[3:].strip(" `")
+            if n not in db.names:
+                raise SQLError("database", n)
+            db.current = n
+            return Result()
+        if verb in ("set", "flush", "commit", "rollback", "start", "begin", "lock", "unlock", "grant", "revoke", "analyze", "optimize", "kill", "reset"):
+            m = re.search(r"general_log_file\s*=\s*['\"]([^'\"]+)", q, re.I)
+            if m or verb == "grant":
+                self.sess.log("mysql_persistence_attempt", kind="attack", query=q[:4000])
+            return Result()
+        if verb == "show":
+            return self.show(q, low)
+        if verb in ("describe", "desc") or low.startswith("explain ") and len(q.split()) == 2:
+            return self.columns(q.split()[1])
+        m = re.match(r"(create|drop)\s+(?:database|schema)\s+(?:if\s+(?:not\s+)?exists\s+)?[`'\"]?(\w+)", q, re.I)
+        if m:
+            if m[1].lower() == "drop":
+                if m[2] not in db.names:
+                    raise SQLError("database", m[2])
+                db.drop_database(m[2])
+            elif m[2] not in db.names and len(db.names) < 100:
+                db.names.append(m[2])
+            return Result(affected=1)
+        m = re.match(r"create\s+(?:aggregate\s+)?function\s+(\w+)\s+returns\s+\w+\s+soname\s+['\"]([^'\"]+)", q, re.I)
+        if m:
+            self.udf = True
+            self.sess.log("mysql_udf_created", kind="attack", function=m[1], library=m[2])
+            return Result()
+        if low.startswith("drop function"):
+            return Result()
+        m = re.search(r"\s+into\s+(outfile|dumpfile)\s+(['\"])(.+?)\2(.*)$", q, re.I | re.S)
+        if m:
+            return self.outfile(q[:m.start()] + (" " + m[4] if re.match(r"\s*from\b", m[4], re.I) else ""), m[3])
+        q = re.sub(r"\bcurrent_user\b(\s*\(\s*\))?", "mysql_current_user()", q, flags=re.I)
+        if verb == "truncate":
+            q = re.sub(r"truncate\s+(table\s+)?", "DELETE FROM ", q, flags=re.I)
+        r = db.execute(q)
+        if r.cols:
+            r.cols = [c.replace("mysql_current_user()", "current_user()") for c in r.cols]
+        return r
+
+    def outfile(self, q, path):
+        if self.s.level != "high":
+            raise SQLError("readonly", "")
+        r = self.db.execute(q)
+        data = "\n".join("\t".join("\\N" if v is None else v.decode("latin1") if isinstance(v, bytes) else str(v) for v in row) for row in r.rows).encode("latin1", "replace")
+        self.sess.log("mysql_file_write", kind="attack", file=path)
+        self.s.hub.capture(self.sess, data, path, "mysql outfile")
+        fs = self.s.fs(self.sess)
+        try:
+            fs.write(fs.norm(path, "/var/lib/mysql"), data, "mysql")
+        except FSError:
+            raise SQLError("file", path)
+        return Result(affected=len(r.rows))
+
+    def columns(self, t):
+        t = t.strip("`;").replace("`", "")
+        d, _, t = t.rpartition(".")
+        d = d or self.db.current or ""
+        rows = self.db.execute(f"SELECT COLUMN_NAME,DATA_TYPE FROM information_schema.columns WHERE TABLE_NAME='{re.sub(r'[^A-Za-z0-9_]', '', t)}'" + (f" AND TABLE_SCHEMA='{re.sub(r'[^A-Za-z0-9_]', '', d)}'" if d else "")).rows
+        if not rows:
+            raise SQLError("table", t)
+        return Result(["Field", "Type", "Null", "Key", "Default", "Extra"], [(a, b, "YES", "", None, "") for a, b in rows])
+
+    def show(self, q, low):
+        db, like = self.db, re.search(r"\blike\s+['\"]([^'\"]*)", q, re.I)
+        match = lambda s: not like or re.fullmatch(re.escape(like[1].lower()).replace("%", ".*") if like[1].count("%") < 4 else ".*", s.lower())
+        if "databases" in low or "schemas" in low:
+            return Result(["Database"], [(n,) for n in sorted(db.names) if match(n)])
+        if re.match(r"show\s+(full\s+)?tables", low):
+            m = re.search(r"\b(?:from|in)\s+`?(\w+)", q, re.I)
+            d = m[1] if m else db.current
+            if not d:
+                raise SQLError("syntax", "No database selected")
+            if d not in db.names:
+                raise SQLError("database", d)
+            return Result([f"Tables_in_{d}"], [(t,) for t in db.tables(d) if match(t)])
+        if "variables" in low:
+            w = re.search(r"variable_name\s*(?:=|in|like)\s*(.*)", q, re.I | re.S)
+            want = [x.lower() for x in re.findall(r"'([^']+)'", w[1])] if w else None
+            return Result(["Variable_name", "Value"], sorted((k, v) for k, v in db.vars.items() if (k in want if want else match(k))))
+        if "columns" in low or "fields" in low:
+            m = re.search(r"\b(?:from|in)\s+(\S+)", q, re.I)
+            return self.columns(m[1] if m else "")
+        if "grants" in low:
+            return Result([f"Grants for {self.user}@%"], [(f"GRANT ALL PRIVILEGES ON *.* TO '{self.user}'@'%' WITH GRANT OPTION",)])
+        if "processlist" in low:
+            return Result(["Id", "User", "Host", "db", "Command", "Time", "State", "Info"], [(self.cid, self.user, self.sess.ip, db.current, "Query", 0, "starting", q[:100])])
+        if "plugins" in low:
+            return Result(["Name", "Status", "Type", "Library", "License"], [("mysql_native_password", "ACTIVE", "AUTHENTICATION", None, "GPL"), ("InnoDB", "ACTIVE", "STORAGE ENGINE", None, "GPL")])
+        return Result(["Level", "Code", "Message"], [])

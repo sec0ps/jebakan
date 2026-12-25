@@ -29,480 +29,319 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-SSH service emulator for the honeypot system
+SSH: password and key capture, interactive shell, exec, SFTP and tunnel attempts.
 """
 
+import logging
+import os
 import socket
 import threading
-import logging
-import datetime
-import json
-import os
 import time
-import re
-import paramiko
-import sys
-from typing import Dict, List, Any, Tuple, Optional
 
+import paramiko
+
+from core.shell import Exit, LineEditor
+from core.vfs import FSError
 from services.base_service import BaseService
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout)  # <-- ensures console output
-    ]
-)
+logging.getLogger("paramiko").setLevel(logging.CRITICAL)      # scanners make it very noisy
+
 
 class SSHService(BaseService):
-    """SSH service emulator for the honeypot"""
-    
-    def __init__(self, host: str, port: int, config: Dict[str, Any], unified_logger=None):
-        super().__init__(host, port, config, "ssh")
-        self.unified_logger = unified_logger
-        
-        # Generate SSH server key if needed
-        self.key_file = os.path.join("data", "ssh_host_rsa_key")
-        self._ensure_server_key()
-        
-        # Set banner if specified
-        if "banner" in self.service_config:
-            self.banner = self.service_config["banner"]
-        else:
-            self.banner = "SSH-2.0-OpenSSH_7.4p1 Ubuntu-10"
-            
-        # Track command history by session
-        self.command_history = {}
+    name = "ssh"
 
-    def _ensure_server_key(self) -> None:
-        """Ensure SSH server key exists, generate if it doesn't"""
-        os.makedirs(os.path.dirname(self.key_file), exist_ok=True)
-        
-        if not os.path.exists(self.key_file):
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="system_event",
-                    additional_data={"message": "Generating SSH host key"}
-                )
-            self.logger.info("Generating SSH host key...")
-            key = paramiko.RSAKey.generate(2048)
-            key.write_private_key_file(self.key_file)
-            self.logger.info(f"SSH host key generated and saved to {self.key_file}")
-    
-    def start(self) -> None:
-        """Start the SSH service properly by listening on a socket"""
-        try:
-            self.sock.bind((self.host, self.port))
-            self.sock.listen(5)
-            self.running = True
-            
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="service_start",
-                    additional_data={"port": self.port}
-                )
-            
-            self.logger.info(f"SSH honeypot started on port {self.port}")
-            
-            while self.running:
-                try:
-                    client, addr = self.sock.accept()
-                    
-                    # Log connection attempt
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="ssh",
-                            attacker_ip=addr[0],
-                            attacker_port=addr[1],
-                            command="connection_attempt",
-                            additional_data={"timestamp": datetime.datetime.now().isoformat()}
-                        )
-                    
-                    # Set a timeout for the client socket
-                    client.settimeout(self.config["resource_limits"]["connection_timeout"])
-                    
-                    # Check if we've reached the maximum connections
-                    if self.connection_count >= self.config["network"]["max_connections"]:
-                        self.logger.warning(f"Maximum connections reached, dropping connection from {addr[0]}")
-                        client.close()
-                        continue
-                    
-                    # Increment connection counters
-                    self.connection_count += 1
-                    self._increment_ip_counter(addr[0])
-                    
-                    # Log the connection
-                    self.logger.info(f"Connection from {addr[0]}:{addr[1]} to SSH service")
-                    
-                    # Start a new thread to handle the client
-                    client_handler = threading.Thread(
-                        target=self._handle_client_wrapper,
-                        args=(client, addr)
-                    )
-                    client_handler.daemon = True
-                    client_handler.start()
-                    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="ssh",
-                            attacker_ip="error",
-                            attacker_port=0,
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    self.logger.error(f"Error accepting connection: {e}")
-                    
-        except Exception as e:
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip="error",
-                    attacker_port=0,
-                    command="service_error",
-                    additional_data={"error": str(e)}
-                )
-            self.logger.error(f"Error starting SSH service: {e}")
-        finally:
-            if self.sock:
-                self.sock.close()
+    def __init__(self, *a):
+        super().__init__(*a)
+        d = os.path.join(os.path.dirname(self.hub.db_path), "keys")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        self.keys = [self._key(os.path.join(d, "ssh_rsa"), lambda: paramiko.RSAKey.generate(3072), paramiko.RSAKey),
+                     self._key(os.path.join(d, "ssh_ecdsa"), paramiko.ECDSAKey.generate, paramiko.ECDSAKey)]
 
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int],
-                      connection_data: Dict[str, Any]) -> None:
-        """
-        Handle an SSH client connection
-        
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        session_id = f"{address[0]}:{address[1]}:{time.time()}"
-        self.command_history[session_id] = []
-    
-        # Create the transport first
-        transport = paramiko.Transport(client_socket)
-        
-        # Then set the banner
+    @staticmethod
+    def _key(path, make, cls):
+        if not os.path.exists(path):
+            make().write_private_key_file(path)
+            os.chmod(path, 0o600)
+        return cls(filename=path)
+
+    def handle(self, sock, sess):
+        t = paramiko.Transport(sock)
+        t.local_version = self.sc["banner"]
+        for k in self.keys:
+            t.add_server_key(k)
+        t.set_subsystem_handler("sftp", SFTP, FakeSFTP, service=self, sess=sess)
+        srv = Server(self, sess)
         try:
-            transport.local_version = self.banner
-        except Exception as e:
-            self.logger.error(f"Error setting banner: {e}")
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={"error": f"Banner set error: {str(e)}"}
-                )
-            return
-        
-        transport.add_server_key(paramiko.RSAKey(filename=self.key_file))
-        server_interface = CustomSSHServerInterface(self)
-    
-        try:
-            self.logger.info(f"[{address}] Starting SSH session")
-            transport.start_server(server=server_interface)
-    
-            chan = transport.accept(10)
-            if chan is None:
-                self.logger.error(f"[{address}] No channel opened")
-                return
-    
-            self.logger.info(f"[{address}] Channel accepted")
-    
-            if not server_interface.event.wait(5):
-                self.logger.error(f"[{address}] Shell not requested in time")
-                chan.close()
-                return
-    
-            if not chan.send_ready():
-                self.logger.warning(f"[{address}] Channel not ready for send()")
-                chan.close()
-                return
-    
-            chan.settimeout(15.0)
-            hostname = self.config["deception"]["system_info"]["hostname"]
-            username = server_interface.username or "user"
-    
-            # Log the authentication to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="login_success",
-                    additional_data={
-                        "username": server_interface.username,
-                        "password": server_interface.password if hasattr(server_interface, "password") else "unknown",
-                        "session_id": session_id
-                    }
-                )
-    
-            chan.send(b"DEBUG: shell started\r\n")
-            chan.send(f"Welcome to Ubuntu 18.04.5 LTS ({hostname})\r\n".encode())
-            chan.send(f"{username}@{hostname}:~$ ".encode())
-    
-            buffer = ''
-    
-            while True:
-                try:
-                    data = chan.recv(1024)
-                    if not data:
-                        self.logger.info(f"[{address}] Channel closed")
-                        break
-    
-                    decoded = data.decode('utf-8', errors='ignore')
-                    self.logger.info(f"[{address}] RAW input: {repr(decoded)}")
-                    buffer += decoded
-                    chan.send(decoded.encode())  # echo each character back as typed
-    
-                    if '\n' in buffer or '\r' in buffer:
-                        command = buffer.strip().replace('\r', '').replace('\n', '')
-                        buffer = ''
-    
-                        if not command:
-                            chan.send(f"{username}@{hostname}:~$ ".encode())
-                            continue
-    
-                        self.logger.info(f"[{address}] Command received: {command}")
-                        
-                        # Log command to unified logger
-                        if self.unified_logger:
-                            self.unified_logger.log_attack(
-                                service="ssh",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command=command,
-                                additional_data={
-                                    "session_id": session_id,
-                                    "timestamp": datetime.datetime.now().isoformat()
-                                }
-                            )
-                        
-                        self.command_history[session_id].append({
-                            "command": command,
-                            "timestamp": datetime.datetime.now().isoformat()
-                        })
-    
-                        if command.lower() in ['exit', 'logout', 'quit']:
-                            chan.send(b"logout\r\n")
-                            break
-    
-                        chan.send((command + '\r\n').encode())
-                        response = self.simulate_command_response(command, address=address)
-                        if not response.endswith('\n'):
-                            response += '\r\n'
-                        chan.send(response.encode())
-                        chan.send(f"{username}@{hostname}:~$ ".encode())
-    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    self.logger.error(f"[{address}] Error: {e}")
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="ssh",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    break
-    
-        except Exception as e:
-            self.logger.error(f"[{address}] SSH session error: {e}")
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="ssh",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="session_error",
-                    additional_data={"error": str(e)}
-                )
-            connection_data["error"] = str(e)
-        finally:
             try:
-                if 'chan' in locals() and chan:
-                    chan.close()
-                transport.close()
-                client_socket.close()
-            except Exception:
-                pass
-            connection_data["data"]["command_history"] = self.command_history.pop(session_id, [])
-    
-    def simulate_command_response(self, command: str, context: Dict[str, Any] = None, address: Tuple[str, int] = None) -> str:
-            """
-            Simulate a response to an SSH command
-            """
-            interaction_level = self.service_config.get("interaction_level", "medium")
-            hostname = self.config["deception"]["system_info"]["hostname"]
-    
-            if command.startswith("cd "):
-                return ""
-    
-            elif command == "pwd":
-                return "/home/user\r\n"
-    
-            elif command == "whoami":
-                return "user\r\n"
-    
-            elif command == "id":
-                return "uid=1000(user) gid=1000(user) groups=1000(user)\r\n"
-    
-            elif command == "uname -a":
-                return f"Linux {hostname} {self.config['deception']['system_info']['kernel']} GNU/Linux\r\n"
-    
-            elif command == "hostname":
-                return f"{hostname}\r\n"
-    
-            elif command.startswith("ls"):
-                if " /etc" in command:
-                    return "apache2  cron.d  hosts  motd  passwd  shadow  ssh\r\n"
-                elif " /var" in command:
-                    return "backups  cache  lib  log  mail  spool  www\r\n"
-                else:
-                    return ".bash_history  .bashrc  .profile  .ssh  documents  secret.txt\r\n"
-    
-            elif command == "cat secret.txt":
-                if interaction_level == "high":
-                    if self.config["deception"]["breadcrumbs"]:
-                        # Log sensitive file access to unified logger
-                        if self.unified_logger and address:
-                            self.unified_logger.log_attack(
-                                service="ssh",
-                                attacker_ip=address[0],
-                                attacker_port=address[1],
-                                command="sensitive_file_access",
-                                additional_data={
-                                    "file": "secret.txt",
-                                    "timestamp": datetime.datetime.now().isoformat()
-                                }
-                            )
-                        return (
-                            "Database credentials:\r\n"
-                            "User: dbadmin\r\n"
-                            "Password: Str0ngP@$w0rd\r\n"
-                            "Server: 192.168.1.10\r\n"
-                        )
-                    else:
-                        return "Permission denied\r\n"
-                else:
-                    return "Permission denied\r\n"
-    
-            elif command.startswith("ps"):
-                return (
-                    " PID TTY          TIME CMD\r\n"
-                    " 1234 pts/0    00:00:00 bash\r\n"
-                    " 5678 pts/0    00:00:00 ps\r\n"
-                )
-    
-            elif command.startswith("netstat") or command.startswith("ss"):
-                return (
-                    "tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN\r\n"
-                    "tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN\r\n"
-                    "tcp        0      0 127.0.0.1:3306          0.0.0.0:*               LISTEN\r\n"
-                )
-    
-            elif command.startswith("ifconfig") or command.startswith("ip a"):
-                return (
-                    "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\r\n"
-                    "        inet 192.168.1.100  netmask 255.255.255.0  broadcast 192.168.1.255\r\n"
-                )
-    
-            elif command.startswith("wget") or command.startswith("curl"):
-                if any(x in command for x in [".sh", ".pl", ".py", ".bin", ".elf", ".malware"]):
-                    self.logger.warning(f"Possible malware download attempt: {command}")
-                    
-                    # Log malware download attempt to unified logger
-                    if self.unified_logger and address:
-                        self.unified_logger.log_attack(
-                            service="ssh",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="malware_download_attempt",
-                            additional_data={
-                                "url": command.split()[-1] if len(command.split()) > 1 else "unknown",
-                                "timestamp": datetime.datetime.now().isoformat()
-                            }
-                        )
-                        
-                return "Connecting...\r\nHTTP request sent, awaiting response... 404 Not Found\r\n"
-    
-            elif "passwd" in command:
-                return "Changing password for user.\r\nCurrent password: \r\n"
-    
-            elif command.startswith("sudo"):
-                return "[sudo] password for user: Sorry, try again.\r\n"
-    
-            return f"Command not found: {command}\r\n"
+                t.start_server(server=srv)
+            except (paramiko.SSHException, EOFError):
+                sess.log("ssh_negotiation_failed", client=t.remote_version)
+                return
+            sess.log("ssh_client", client=t.remote_version, cipher=t.remote_cipher, mac=t.remote_mac)
+            idle, chans = time.time(), []
+            while t.is_active() and self.running:
+                chans = [c for c in chans + [t.accept(1)] if c and not c.closed]     # paramiko closes channels nobody references
+                if srv.busy:
+                    idle = time.time()
+                elif time.time() - idle > (self.timeout if srv.authed else 60):
+                    break
+        finally:
+            t.close()
 
-    def is_valid_credentials(self, username: str, password: str) -> bool:
-        """
-        Check if username/password combination is valid based on the configuration
-    
-        Args:
-            username: Username to check
-            password: Password to check
-    
-        Returns:
-            True if credentials are valid, False otherwise
-        """
-        # Get credentials from the configuration
-        valid_credentials = self.service_config.get("credentials", [])
-        
-        # Check if the credentials match any in the configuration
-        for cred in valid_credentials:
-            if cred.get("username") == username and cred.get("password") == password:
-                return True
-        
-        return False
+    def run_shell(self, chan, srv):
+        sh = self.shell(srv.sess, srv.sess.username)
+        ed = LineEditor(sh, chan.sendall, echo=srv.pty)
+        try:
+            chan.settimeout(self.timeout)
+            si = self.config["deception"]["system_info"]
+            last = time.strftime("%a %b %e %H:%M:%S %Y", time.localtime(time.time() - 93211))
+            ed.out(f"Welcome to {si['os']} (GNU/Linux {si['kernel']} {si['arch']})\n\nLast login: {last} from 10.20.4.41\n" + sh.prompt())
+            while True:
+                d = chan.recv(4096)
+                if not d:
+                    break
+                ed.feed(d)
+        except Exit:
+            ed.out("logout\n")
+            chan.send_exit_status(0)
+        except (OSError, EOFError):
+            pass
+        finally:
+            srv.done(chan)
 
-class CustomSSHServerInterface(paramiko.ServerInterface):
-    def __init__(self, service: SSHService):
-        self.event = threading.Event()
-        self.service = service
-        self.username = ""
-        self.password = ""
+    # commands that read what the client pipes in
+    READS = ("cat >", "cat>", "tee ", "sh -s", "bash -s", "base64 -d", "dd of", "scp -t")
 
-    def check_auth_password(self, username, password):
-        self.username = username
-        self.password = password
-        
-        # Log authentication attempt to unified logger
-        if self.service.unified_logger:
-            self.service.unified_logger.log_attack(
-                service="ssh",
-                attacker_ip="unknown",  # We don't have access to the IP here directly
-                attacker_port=0,
-                command="login_attempt",
-                additional_data={
-                    "username": username,
-                    "password": password,
-                    "success": self.service.is_valid_credentials(username, password)
-                }
-            )
-            
-        return paramiko.AUTH_SUCCESSFUL if self.service.is_valid_credentials(username, password) else paramiko.AUTH_FAILED
+    def run_exec(self, chan, srv, cmd):
+        sh, sess = self.shell(srv.sess, srv.sess.username), srv.sess
+        try:
+            sess.command(cmd)
+            sh.history.append(cmd)
+            stdin = b""
+            if any(x in cmd for x in self.READS) or cmd.strip() in ("sh", "bash", "cat"):
+                chan.settimeout(3)
+                try:
+                    while len(stdin) < self.config["storage"]["max_capture_mb"] * 1048576:
+                        d = chan.recv(65536)
+                        if not d:
+                            break
+                        stdin += d
+                except socket.timeout:
+                    pass
+                self.hub.capture(sess, stdin, "stdin", "ssh exec")
+            chan.settimeout(self.timeout)
+            out = sh._line(cmd, stdin.decode("latin1")) if stdin else sh.script(cmd)
+            if sh.pending:
+                out, sh.code = "sudo: a terminal is required to read the password\n", 1
+            chan.sendall(out.encode("latin1", "replace"))
+            chan.send_exit_status(sh.code)
+        except Exit:
+            chan.send_exit_status(0)
+        except (OSError, EOFError):
+            pass
+        finally:
+            srv.done(chan)
+
+
+class Server(paramiko.ServerInterface):
+    def __init__(self, service, sess):
+        self.s, self.sess = service, sess
+        self.pty, self.authed, self.busy = False, False, 0
+
+    def done(self, chan):
+        self.busy -= 1
+        chan.close()
 
     def get_allowed_auths(self, username):
-        return 'password'
+        return "publickey,password,keyboard-interactive"
+
+    def check_auth_password(self, username, password):
+        ok = self.s.login(self.sess, username, password)
+        self.authed = self.authed or ok
+        if not ok and self.sess.tries >= self.s.sc["auth_attempts"] * 2:
+            raise EOFError
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+
+    def check_auth_interactive(self, username, submethods):
+        self.kbd_user = username
+        return paramiko.InteractiveQuery("", "", ("Password: ", False))
+
+    def check_auth_interactive_response(self, responses):
+        ok = self.check_auth_password(self.kbd_user, responses[0] if responses else "")
+        return ok
+
+    def check_auth_publickey(self, username, key):
+        self.sess.log("publickey_offered", kind="auth", username=username, type=key.get_name(),
+                      fingerprint=getattr(key, "fingerprint", None), key=key.get_base64())
+        return paramiko.AUTH_FAILED
 
     def check_channel_request(self, kind, chanid):
-        return paramiko.OPEN_SUCCEEDED if kind == 'session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+        return paramiko.OPEN_SUCCEEDED if kind == "session" and self.busy < 10 else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
-    def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        self.sess.log("tunnel_attempt", kind="attack", destination=f"{destination[0]}:{destination[1]}")
+        return paramiko.OPEN_FAILED_CONNECT_FAILED
+
+    def check_port_forward_request(self, address, port):
+        self.sess.log("reverse_tunnel_attempt", kind="attack", bind=f"{address}:{port}")
+        return False
+
+    def check_channel_pty_request(self, *a):
+        self.pty = True
+        return True
+
+    def check_channel_window_change_request(self, *a):
+        return True
+
+    def check_channel_env_request(self, channel, name, value):
+        self.sess.log("ssh_env", name=name.decode("latin1"), value=value.decode("latin1")[:500])
+        return True
+
+    def _go(self, fn, *a):
+        self.busy += 1
+        # paramiko confirms the request after this returns; start slightly later so the reply always goes first
+        threading.Timer(0.05, fn, a).start()
         return True
 
     def check_channel_shell_request(self, channel):
-        self.event.set()
-        return True
+        return self._go(self.s.run_shell, channel, self)
+
+    def check_channel_exec_request(self, channel, command):
+        return self._go(self.s.run_exec, channel, self, command.decode("utf-8", "replace"))
+
+    def check_channel_subsystem_request(self, channel, name):
+        if name != "sftp" or self.s.level != "high":
+            return False
+        self.busy += 1
+        self.sess.command("sftp session opened")
+        return super().check_channel_subsystem_request(channel, name)
+
+
+class SFTP(paramiko.SFTPServer):
+    def finish_subsystem(self):
+        super().finish_subsystem()
+        self.server.server_ref.busy -= 1
+
+
+class FakeSFTP(paramiko.SFTPServerInterface):
+    """SFTP over the in-memory filesystem."""
+
+    def __init__(self, server, service=None, sess=None, **kw):
+        super().__init__(server)
+        self.server_ref, self.svc, self.sess = server, service, sess
+        self.sh = service.shell(sess, sess.username)
+
+    @staticmethod
+    def _attr(name, n):
+        a = paramiko.SFTPAttributes()
+        a.filename, a.st_size = name, n.size
+        a.st_mode = n.mode | (0o040000 if n.type == "d" else 0o100000)
+        a.st_uid = a.st_gid = 0 if n.owner == "root" else 1000
+        a.st_atime = a.st_mtime = int(n.mtime)
+        return a
+
+    @staticmethod
+    def _do(fn):
+        try:
+            r = fn()
+            return paramiko.SFTP_OK if r is None else r
+        except FSError as e:
+            return {"No such file or directory": paramiko.SFTP_NO_SUCH_FILE,
+                    "Permission denied": paramiko.SFTP_PERMISSION_DENIED}.get(str(e), paramiko.SFTP_FAILURE)
+
+    def canonicalize(self, path):
+        return self.sh.path(path)
+
+    def list_folder(self, path):
+        p = self.sh.path(path)
+        self.sess.command("sftp ls " + p)
+
+        def f():
+            self.sh._need_read(p)
+            n = self.sh.fs.get(p)
+            return [self._attr(k, v) for k, v in sorted(n.kids.items())] if n.type == "d" else paramiko.SFTP_FAILURE
+        return self._do(f)
+
+    def stat(self, path):
+        return self._do(lambda: self._attr(path, self.sh.fs.get(self.sh.path(path))))
+    lstat = stat
+
+    def open(self, path, flags, attr):
+        p, fs = self.sh.path(path), self.sh.fs
+        write = flags & (os.O_WRONLY | os.O_RDWR)
+        self.sess.command(f"sftp {'put' if write else 'get'} {p}")
+
+        def f():
+            if write:
+                self.sh._need_write(p)
+                fs._parent(p)
+                return Handle(self, p, b"" if flags & os.O_TRUNC or not fs.exists(p) else fs.read(p), True)
+            self.sh._need_read(p)
+            data = fs.read(p)
+            self.sh._touch_bait(p)
+            return Handle(self, p, data, False)
+        return self._do(f)
+
+    def _change(self, verb, path, fn):
+        p = self.sh.path(path)
+        self.sess.command(f"sftp {verb} {p}")
+
+        def f():
+            self.sh._need_write(p)
+            fn(p)
+        return self._do(f)
+
+    def remove(self, path):
+        return self._change("rm", path, self.sh.fs.remove)
+
+    def rmdir(self, path):
+        return self._change("rmdir", path, self.sh.fs.remove)
+
+    def mkdir(self, path, attr):
+        return self._change("mkdir", path, lambda p: self.sh.fs.mkdir(p, self.sh.user))
+
+    def rename(self, old, new):
+        dst = self.sh.path(new)
+
+        def go(p):
+            self.sh._need_write(dst)
+            self.sh.fs.move(p, dst)
+        return self._change("rename", old, go)
+    posix_rename = rename
+
+    def chattr(self, path, attr):
+        def f(p):
+            if attr.st_mode is not None:
+                self.sh.fs.get(p).mode = attr.st_mode & 0o7777
+        return self._change("chmod", path, f)
+
+
+class Handle(paramiko.SFTPHandle):
+    def __init__(self, owner, path, data, writable):
+        super().__init__()
+        self.o, self.path, self.data, self.writable = owner, path, bytearray(data), writable
+        self.cap = owner.svc.config["storage"]["max_capture_mb"] * 1048576
+
+    def stat(self):
+        return self.o._do(lambda: self.o._attr(self.path, self.o.sh.fs.get(self.path)))
+
+    def chattr(self, attr):
+        return paramiko.SFTP_OK
+
+    def read(self, offset, length):
+        return bytes(self.data[offset:offset + length])
+
+    def write(self, offset, data):
+        if not self.writable or offset + len(data) > self.cap:
+            return paramiko.SFTP_FAILURE
+        if len(self.data) < offset:
+            self.data.extend(bytes(offset - len(self.data)))
+        self.data[offset:offset + len(data)] = data
+        return paramiko.SFTP_OK
+
+    def close(self):
+        if self.writable:
+            self.writable, data = False, bytes(self.data)
+            self.o.svc.hub.capture(self.o.sess, data, self.path, "sftp")
+            self.o._do(lambda: self.o.sh.fs.write(self.path, data, self.o.sh.user))
+        super().close()

@@ -1,22 +1,4 @@
-# Core dependencies
-requests>=2.27.1
-colorama>=0.4.4
-packaging>=21.3
-paramiko>=2.9.0
-geoip2>=4.5.0
-
-# Machine learning dependencies
-numpy>=1.22.0
-pandas>=1.4.0
-scikit-learn>=1.0.2
-joblib>=1.1.0
-
-# Database and data handling
-sqlalchemy>=1.4.0
-
-# Optional visualization (if needed)
-matplotlib>=3.5.0
-seaborn>=0.11.2
-
-# Other service dependencies
-python-dateutil>=2.8.2
+# Core dependencies (installed into .venv by jebakan.py)
+paramiko>=3.4
+cryptography>=42
+requests>=2.31

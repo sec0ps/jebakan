@@ -29,520 +29,181 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-VNC service emulator for the honeypot system
+VNC (RFB 3.8): the response is checked against the configured passwords, unknown ones are kept in
+crackable form, and a successful login gets a live terminal drawn over the framebuffer.
 """
 
-import socket
-import threading
-import logging
-import datetime
-import json
 import os
-import time
+import re
 import struct
-import hashlib
-import random
-from typing import Dict, List, Any, Tuple, Optional
+import time
 
+try:
+    from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
+except ImportError:                                    # cryptography before 43
+    from cryptography.hazmat.primitives.ciphers.algorithms import TripleDES
+from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
+from core.shell import Exit, LineEditor
 from services.base_service import BaseService
 
+COLS, ROWS, CW, CH = 80, 25, 8, 16
+W, H = COLS * CW, ROWS * CH
+KEYS = {0xff0d: "\r", 0xff8d: "\r", 0xff08: "\x7f", 0xff09: "\t", 0xff1b: "\x1b", 0xff52: "\x1b[A", 0xff54: "\x1b[B"}
+WORDLIST = "password admin 123456 12345678 1234 12345 vnc root secret test qwerty passw0rd letmein changeme default raspberry user support 1111 0000 abc123 iloveyou".split()
+
+
+def respond(password, challenge):
+    """VNC auth: DES-ECB of the challenge with a bit-reversed 8-byte key."""
+    key = bytes(int(f"{b:08b}"[::-1], 2) for b in password.encode("latin1", "replace")[:8].ljust(8, b"\0"))
+    e = Cipher(TripleDES(key * 3), modes.ECB()).encryptor()
+    return e.update(challenge) + e.finalize()
+
+
 class VNCService(BaseService):
-    """VNC service emulator for the honeypot"""
+    name = "vnc"
 
-    def __init__(self, host: str, port: int, config: Dict[str, Any], unified_logger=None):
-        """
-        Initialize the VNC service
-    
-        Args:
-            host: Host IP to bind to
-            port: Port to listen on
-            config: Global configuration dictionary
-            unified_logger: Unified logger instance for centralized logging
-        """
-        super().__init__(host, port, config, "vnc")
-        
-        # Store unified logger instance
-        self.unified_logger = unified_logger
-    
-        # VNC specific configurations
-        self.server_version = self.service_config.get("server_version", "RFB 003.008")
-        self.auth_methods = [2]  # VNC Authentication
-        self.challenge = os.urandom(16)  # Random 16-byte challenge
+    def handle(self, sock, sess):
+        sock.sendall(self.sc["server_version"].encode()[:11] + b"\n")
+        ver = self.recvn(sock, 12)
+        sess.log("vnc_client", version=ver.decode("latin1").strip())
+        old = ver[4:11] < b"003.007"
+        if old:
+            sock.sendall(struct.pack(">I", 2))
+        else:
+            sock.sendall(b"\x01\x02")
+            if self.recvn(sock, 1) != b"\x02":
+                return
+        challenge = os.urandom(16)
+        sock.sendall(challenge)
+        resp = self.recvn(sock, 16)
+        known = [p for _, p in self.candidates()] + WORDLIST
+        pw = next((p for p in known if respond(p, challenge) == resp), None)
+        user = next((u for u, p in self.candidates() if p == pw), "")
+        extra = {} if pw is not None else {"hash": f"$vnc$*{challenge.hex().upper()}*{resp.hex().upper()}"}
+        if not self.login(sess, user, pw, **extra):
+            sock.sendall(struct.pack(">I", 1) + (b"" if old else struct.pack(">I", 22) + b"Authentication failure"))
+            return
+        sock.sendall(struct.pack(">I", 0))
+        self.recvn(sock, 1)
+        name = self.sc["desktop_name"].encode("utf-8", "replace")
+        sock.sendall(struct.pack(">HH", W, H) + struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0) + struct.pack(">I", len(name)) + name)
+        Desktop(self, sock, sess).run()
 
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int],
-                     connection_data: Dict[str, Any]) -> None:
-        """
-        Handle a client connection to the VNC service
-    
-        Args:
-            client_socket: Client socket object
-            address: Client address tuple (ip, port)
-            connection_data: Dictionary to store connection data for logging
-        """
-        connection_data["data"]["connection_time"] = datetime.datetime.now().isoformat()
-        
-        # Log connection attempt to unified logger
-        if self.unified_logger:
-            self.unified_logger.log_attack(
-                service="vnc",
-                attacker_ip=address[0],
-                attacker_port=address[1],
-                command="connection_attempt",
-                additional_data={"timestamp": datetime.datetime.now().isoformat()}
-            )
-    
+
+class Desktop:
+    def __init__(self, svc, sock, sess):
+        self.s, self.sock, self.sess = svc, sock, sess
+        self.grid, self.x, self.y = [[" "] * COLS for _ in range(ROWS)], 0, 0
+        self.dirty, self.want, self.last_full = set(range(ROWS)), False, 0
+        self.pixels(32, 0, 1, 255, 255, 255, 16, 8, 0)
+        self.sh = svc.shell(sess, "root")
+        self.ed = LineEditor(self.sh, self.put)
+
+    def pixels(self, bpp, big, true, rm, gm, bm, rs, gs, bs):
+        size = bpp // 8 if bpp in (8, 16, 32) else 4
+
+        def pack(r, g, b):
+            v = (r * rm // 255 << rs) | (g * gm // 255 << gs) | (b * bm // 255 << bs) if true else (255 if r > 100 else 0)
+            return (v & (1 << size * 8) - 1).to_bytes(size, "big" if big else "little")
+        bg, fg = pack(0, 0, 0), pack(204, 204, 204)
+        self.rowbits = [b"".join(fg if v >> (7 - i) & 1 else bg for i in range(8)) for v in range(256)]
+
+    def put(self, data):
+        text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", data.decode("latin1"))
+        for c in text:
+            if c == "\r":
+                self.x = 0
+            elif c == "\n":
+                self.y += 1
+            elif c == "\b":
+                self.x = max(0, self.x - 1)
+            elif " " <= c <= "~":
+                if self.x >= COLS:
+                    self.x, self.y = 0, self.y + 1
+                if self.y >= ROWS:
+                    self.scroll()
+                self.grid[self.y][self.x] = c
+                self.dirty.add(self.y)
+                self.x += 1
+            if self.y >= ROWS:
+                self.scroll()
+
+    def scroll(self):
+        self.grid = self.grid[1:] + [[" "] * COLS]
+        self.y = ROWS - 1
+        self.dirty = set(range(ROWS))
+
+    def flush(self):
+        if not (self.want and self.dirty):
+            return
+        rows, self.dirty, self.want = sorted(self.dirty), set(), False
+        out = [struct.pack(">BxH", 0, len(rows))]
+        for y in rows:
+            line = [FONT[(ord(c) - 32) * CH:(ord(c) - 31) * CH] for c in self.grid[y]]
+            if y == self.y and self.x < COLS:
+                line[self.x] = b"\xff" * CH
+            out.append(struct.pack(">HHHHi", 0, y * CH, W, CH, 0))
+            out += [b"".join(self.rowbits[g[r]] for g in line) for r in range(CH)]
+        self.sock.sendall(b"".join(out))
+
+    def run(self):
+        rd = lambda n: self.s.recvn(self.sock, n)
+        self.ed.out(f"Last login: {time.strftime('%a %b %e %H:%M', time.localtime(time.time() - 40211))} on :0\n" + self.sh.prompt())
         try:
-            self.logger.info(f"VNC connection attempt from {address[0]}:{address[1]}")
-    
-            # Send VNC Protocol Version
-            self._send_protocol_version(client_socket)
-    
-            # Receive client protocol version
-            client_version = client_socket.recv(12).decode('ascii', errors='ignore')
-            if not client_version:
-                return
-    
-            connection_data["data"]["client_version"] = client_version
-            self.logger.debug(f"Client protocol version: {client_version}")
-            
-            # Log client version to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="protocol_negotiation",
-                    additional_data={"client_version": client_version}
-                )
-    
-            # Send supported authentication types
-            self._send_auth_types(client_socket)
-    
-            # Receive chosen auth type
-            auth_type = client_socket.recv(1)
-            if not auth_type or len(auth_type) == 0:
-                return
-    
-            auth_type_num = auth_type[0]
-            connection_data["data"]["auth_type"] = auth_type_num
-    
-            if auth_type_num == 2:  # VNC Authentication
-                # Send challenge
-                client_socket.send(self.challenge)
-    
-                # Receive encrypted challenge (16 bytes)
-                response = client_socket.recv(16)
-                if not response or len(response) != 16:
-                    return
-    
-                # Attempt to extract password from response
-                password = self._extract_password_from_response(response)
-    
-                # Log the authentication attempt
-                auth_data = {
-                    "password": password,
-                    "timestamp": datetime.datetime.now().isoformat()
-                }
-    
-                if "auth_attempts" not in connection_data["data"]:
-                    connection_data["data"]["auth_attempts"] = []
-    
-                connection_data["data"]["auth_attempts"].append(auth_data)
-    
-                self.logger.info(f"VNC authentication attempt from {address[0]} with password '{password}'")
-                
-                # Log authentication attempt to unified logger
-                if self.unified_logger:
-                    self.unified_logger.log_attack(
-                        service="vnc",
-                        attacker_ip=address[0],
-                        attacker_port=address[1],
-                        command="login_attempt",
-                        additional_data={
-                            "password": password,
-                            "timestamp": datetime.datetime.now().isoformat()
-                        }
-                    )
-    
-                # Check if the password matches any in the credentials list
-                credentials = self.service_config.get("credentials", [])
-                auth_success = False
-                
-                for cred in credentials:
-                    if cred.get("password") == password:
-                        auth_success = True
-                        break
-                
-                if auth_success:
-                    # Send authentication successful
-                    self._send_auth_success(client_socket)
-                    self.logger.info(f"VNC authentication successful from {address[0]} with password '{password}'")
-                    
-                    # Log successful authentication to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="vnc",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="login_success",
-                            additional_data={
-                                "password": password,
-                                "timestamp": datetime.datetime.now().isoformat()
-                            }
-                        )
-                    
-                    # Handle post-authentication interaction
-                    self._handle_post_auth(client_socket, connection_data, address)
-                else:
-                    # Send authentication failed
-                    self._send_auth_failed(client_socket)
-                    self.logger.info(f"VNC authentication failed from {address[0]} with password '{password}'")
-                    
-                    # Log failed authentication to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="vnc",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="login_failure",
-                            additional_data={
-                                "password": password,
-                                "timestamp": datetime.datetime.now().isoformat()
-                            }
-                        )
-            else:
-                # Unsupported auth type
-                self.logger.warning(f"Unsupported auth type: {auth_type_num}")
-                # Send failure
-                client_socket.send(struct.pack(">I", 1))  # Authentication failed
-                
-                # Log unsupported auth type to unified logger
-                if self.unified_logger:
-                    self.unified_logger.log_attack(
-                        service="vnc",
-                        attacker_ip=address[0],
-                        attacker_port=address[1],
-                        command="unsupported_auth_type",
-                        additional_data={"auth_type": auth_type_num}
-                    )
-    
-        except Exception as e:
-            self.logger.error(f"Error handling VNC client: {e}")
-            connection_data["error"] = str(e)
-            
-            # Log error to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={"error": str(e)}
-                )
-        finally:
-            client_socket.close()
-
-    def _send_protocol_version(self, client_socket: socket.socket) -> None:
-        """Send VNC protocol version string"""
-        version_string = f"{self.server_version}\n"
-        client_socket.send(version_string.encode('ascii'))
-
-    def _send_auth_types(self, client_socket: socket.socket) -> None:
-        """Send supported authentication types"""
-        # First byte is number of auth types
-        data = bytearray([len(self.auth_methods)])
-        # Add each auth type
-        for auth_type in self.auth_methods:
-            data.append(auth_type)
-
-        client_socket.send(data)
-
-    def _extract_password_from_response(self, response: bytes) -> str:
-        """
-        Extract password from VNC authentication response
-
-        In a real VNC server, this would involve decrypting the response.
-        For the honeypot, we'll simulate the process.
-
-        Args:
-            response: VNC authentication response
-
-        Returns:
-            Extracted password or placeholder
-        """
-        # For the honeypot, we'll log the response but return a placeholder
-        # In a real VNC authentication, we'd need to compare against known passwords
-        credentials = self.get_fake_credentials()
-
-        # Log the raw response for potential later analysis
-        self.logger.debug(f"Auth response (hex): {response.hex()}")
-
-        return credentials["password"]
-
-    def _send_auth_failed(self, client_socket: socket.socket) -> None:
-        """Send authentication failed message"""
-        # Send auth result (4 bytes): 1 = failed
-        client_socket.send(struct.pack(">I", 1))
-
-        # Send error message (VNC 3.8+)
-        error_msg = "Authentication failed"
-
-        # First 4 bytes: length of message
-        client_socket.send(struct.pack(">I", len(error_msg)))
-
-        # Then the message itself
-        client_socket.send(error_msg.encode('utf-8'))
-        
-    def _send_auth_success(self, client_socket: socket.socket) -> None:
-        """Send authentication success message"""
-        # Send auth result (4 bytes): 0 = success
-        client_socket.send(struct.pack(">I", 0))
-        
-    def _handle_post_auth(self, client_socket: socket.socket, connection_data: Dict[str, Any], address: Tuple[str, int]) -> None:
-        """
-        Handle post-authentication interaction
-        
-        Args:
-            client_socket: Client socket object
-            connection_data: Dictionary to store connection data for logging
-            address: Client address tuple (ip, port)
-        """
-        try:
-            # For a honeypot, we'll just receive client message and send minimal responses
-            # In a real VNC server, we would handle actual screen sharing
-            
-            # First, client will send ClientInit message (1 byte)
-            client_init = client_socket.recv(1)
-            if not client_init:
-                return
-                
-            shared_flag = client_init[0]
-            connection_data["data"]["shared_flag"] = shared_flag
-            
-            # Log client init to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="client_init",
-                    additional_data={"shared_flag": shared_flag}
-                )
-            
-            # Send ServerInit message (basic server info)
-            self._send_server_init(client_socket)
-            
-            # In a real implementation, we would continue with frame buffer updates
-            # For the honeypot, we'll just keep the connection open and log any received data
-            
-            # Set a timeout for idle connections
-            client_socket.settimeout(60)  # 60 seconds timeout
-            
             while True:
-                try:
-                    # Wait for client messages
-                    message_type = client_socket.recv(1)
-                    if not message_type or len(message_type) == 0:
-                        break
-                        
-                    # Log the message type
-                    msg_type_num = message_type[0]
-                    self.logger.debug(f"Received message type: {msg_type_num}")
-                    
-                    # Read the rest of the message based on the type
-                    # This would be implemented based on RFB protocol
-                    # For honeypot, we'll just read some data and log it
-                    
-                    # Different message types have different lengths
-                    if msg_type_num == 0:  # FramebufferUpdateRequest
-                        data = client_socket.recv(9)  # Additional 9 bytes
-                        msg_type_name = "FramebufferUpdateRequest"
-                    elif msg_type_num == 2:  # KeyEvent
-                        data = client_socket.recv(7)  # Additional 7 bytes
-                        msg_type_name = "KeyEvent"
-                    elif msg_type_num == 3:  # PointerEvent
-                        data = client_socket.recv(5)  # Additional 5 bytes
-                        msg_type_name = "PointerEvent"
-                    elif msg_type_num == 4:  # ClientCutText
-                        # First 3 bytes are padding, then 4 bytes length
-                        header = client_socket.recv(7)
-                        msg_type_name = "ClientCutText"
-                        if len(header) == 7:
-                            length = struct.unpack(">I", header[3:7])[0]
-                            data = client_socket.recv(length)
-                    else:
-                        # Unknown message type, read a small amount to prevent blocking
-                        data = client_socket.recv(8)
-                        msg_type_name = f"Unknown({msg_type_num})"
-                    
-                    # Log interactions for analysis
-                    if "interactions" not in connection_data["data"]:
-                        connection_data["data"]["interactions"] = []
-                        
-                    connection_data["data"]["interactions"].append({
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "message_type": msg_type_num,
-                        "data_hex": data.hex() if data else ""
-                    })
-                    
-                    # Log client message to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="vnc",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command=f"vnc_message_{msg_type_name}",
-                            additional_data={
-                                "message_type": msg_type_num,
-                                "message_type_name": msg_type_name,
-                                "data_hex": data.hex() if data else ""
-                            }
-                        )
-                    
-                except socket.timeout:
-                    # Connection idle, break the loop
-                    break
-                except Exception as e:
-                    self.logger.error(f"Error in post-auth handling: {e}")
-                    
-                    # Log error to unified logger
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="vnc",
-                            attacker_ip=address[0],
-                            attacker_port=address[1],
-                            command="error",
-                            additional_data={"error": str(e), "context": "post_auth_handling"}
-                        )
-                    break
-                    
-        except Exception as e:
-            self.logger.error(f"Error in post-authentication handling: {e}")
-            
-            # Log error to unified logger
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip=address[0],
-                    attacker_port=address[1],
-                    command="error",
-                    additional_data={"error": str(e), "context": "post_auth_setup"}
-                )
-            
-    def _send_server_init(self, client_socket: socket.socket) -> None:
-        """
-        Send ServerInit message with fake display information
-        
-        Args:
-            client_socket: Client socket object
-        """
-        # Create a minimal ServerInit message
-        # Format: width (2 bytes), height (2 bytes), pixel format (16 bytes), name length (4 bytes), name (variable)
-        
-        # Set fake screen resolution (800x600)
-        width = 800
-        height = 600
-        
-        # Pixel format (16 bytes)
-        # bits-per-pixel (1), depth (1), big-endian-flag (1), true-color-flag (1)
-        # red-max (2), green-max (2), blue-max (2)
-        # red-shift (1), green-shift (1), blue-shift (1), padding (3)
-        pixel_format = bytearray([
-            32,  # bits-per-pixel
-            24,  # depth
-            0,   # big-endian-flag (0 = little endian)
-            1,   # true-color-flag
-            0, 255,  # red-max (255)
-            0, 255,  # green-max (255)
-            0, 255,  # blue-max (255)
-            16,  # red-shift
-            8,   # green-shift
-            0,   # blue-shift
-            0, 0, 0  # padding
-        ])
-        
-        # Server name
-        server_name = "Honeypot VNC Server"
-        name_bytes = server_name.encode('ascii')
-        
-        # Construct the message
-        message = struct.pack(">HH", width, height)  # Screen resolution
-        message += pixel_format  # Pixel format
-        message += struct.pack(">I", len(name_bytes))  # Name length
-        message += name_bytes  # Server name
-        
-        # Send the message
-        client_socket.send(message)
-        
-    def start(self) -> None:
-        """Start the VNC service"""
-        try:
-            self.sock.bind((self.host, self.port))
-            self.sock.listen(5)
-            self.running = True
-            
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip="system",
-                    attacker_port=0,
-                    command="service_start",
-                    additional_data={"port": self.port}
-                )
-            
-            self.logger.info(f"VNC honeypot started on port {self.port}")
-            
-            while self.running:
-                try:
-                    client, addr = self.sock.accept()
-                    
-                    # Set a timeout for the client socket
-                    client.settimeout(self.config["resource_limits"]["connection_timeout"])
-                    
-                    # Check if we've reached the maximum connections
-                    if self.connection_count >= self.config["network"]["max_connections"]:
-                        self.logger.warning(f"Maximum connections reached, dropping connection from {addr[0]}")
-                        client.close()
-                        continue
-                    
-                    # Increment connection counters
-                    self.connection_count += 1
-                    self._increment_ip_counter(addr[0])
-                    
-                    # Log the connection
-                    self.logger.info(f"Connection from {addr[0]}:{addr[1]} to VNC service")
-                    
-                    # Start a new thread to handle the client
-                    client_handler = threading.Thread(
-                        target=self._handle_client_wrapper,
-                        args=(client, addr)
-                    )
-                    client_handler.daemon = True
-                    client_handler.start()
-                    
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if self.unified_logger:
-                        self.unified_logger.log_attack(
-                            service="vnc",
-                            attacker_ip="error",
-                            attacker_port=0,
-                            command="error",
-                            additional_data={"error": str(e)}
-                        )
-                    self.logger.error(f"Error accepting connection: {e}")
-                    
-        except Exception as e:
-            if self.unified_logger:
-                self.unified_logger.log_attack(
-                    service="vnc",
-                    attacker_ip="error",
-                    attacker_port=0,
-                    command="service_error",
-                    additional_data={"error": str(e)}
-                )
-            self.logger.error(f"Error starting VNC service: {e}")
-        finally:
-            if self.sock:
-                self.sock.close()
+                t = rd(1)[0]
+                if t == 0:
+                    self.pixels(*struct.unpack(">3xBxBBHHHBBB3x", rd(19)))
+                    self.dirty = set(range(ROWS))
+                elif t == 2:
+                    rd(struct.unpack(">xH", rd(3))[0] * 4)
+                elif t == 3:
+                    self.want = True
+                    if not rd(9)[0] and time.time() - self.last_full > 0.2:       # full redraws are rate limited
+                        self.dirty, self.last_full = set(range(ROWS)), time.time()
+                elif t == 4:
+                    down, key = struct.unpack(">B2xI", rd(7))
+                    c = KEYS.get(key) or (chr(key) if 32 <= key < 127 else None)
+                    if down and c:
+                        old = self.y
+                        self.ed.feed(c.encode())
+                        self.dirty |= {old, min(self.y, ROWS - 1)}
+                elif t == 5:
+                    rd(5)
+                elif t == 6:
+                    n = struct.unpack(">3xI", rd(7))[0]
+                    self.sess.log("vnc_clipboard", kind="command", text=rd(min(n, 1 << 20)).decode("latin1")[:4000])
+                else:
+                    self.sess.log("vnc_unknown_message", type=t)
+                    return
+                self.flush()
+        except Exit:
+            pass
+
+
+# 8x16 bitmap glyphs for ASCII 32-126, rasterised from DejaVu Sans Mono
+FONT = bytes.fromhex(
+    "0000000000000000000000000000000000000000101010101010001010000000000000002828282800000000000000000000001212167f2424fe28484800000000000000083e"
+    "4948380e09493e08080000000000609090621c66090906000000000000001c202030494d45623d0000000000000010101010000000000000000000000c080810101010101008"
+    "08040000000030101008080808080810102000000000000008493e1c6b080000000000000000000000101010fe10101000000000000000000000000000000018181020000000"
+    "00000000000000380000000000000000000000000000000000181800000000000000020404080818101020204000000000001c224141494141221c0000000000000038080808"
+    "080808083e000000000000003e430101020c18207f000000000000003e4101031c0301433e00000000000000060a1a1222427f0202000000000000007e40407c030101433c00"
+    "0000000000001e21405e634141231e000000000000007f0202040408181020000000000000003e4141413e6341613e000000000000003c624141633d01423c00000000000000"
+    "00001818000000181800000000000000000018180000001818102000000000000000010e70700e0100000000000000000000007f00007f000000000000000000000040380707"
+    "38400000000000000000384404081010001010000000000000001e3321474949494720301e00000000000814141422223e6341000000000000007e4141417e4141417e000000"
+    "000000001e214040404040211e000000000000007c424141414141427c000000000000007f4040407f4040407f000000000000007f4040407f40404040000000000000001e21"
+    "4040434141211e00000000000000414141417f41414141000000000000007c101010101010107c000000000000001c0404040404044438000000000000004244485070484444"
+    "420000000000000040404040404040407f0000000000000063635555554941414100000000000000616151514945454343000000000000001c224141414141221c0000000000"
+    "00007e434141437e404040000000000000001c224141414141231e060200000000007e4341417e42414140000000000000003e6140603e0301433e00000000000000fe101010"
+    "10101010100000000000000041414141414141413e00000000000000416322222214141408000000000000008181815a5a5a666666000000000000006322141c081436224100"
+    "000000000000824428281010101010000000000000007f030604081030607f00000000001c101010101010101010101c00000000000040202010101808080404020000003808"
+    "08080808080808080838000000000000102844c60000000000000000000000000000000000000000000000ff000000100800000000000000000000000000000000001c22023e"
+    "42463a0000000000404040407c66424242667c0000000000000000001c22404040221c0000000000020202023e66424242663e0000000000000000003c66427e40623c000000"
+    "00000c1010107c1010101010100000000000000000003e66424242663a02221c0000404040405c6242424242420000000000100000007010101010107c000000000008000000"
+    "38080808080808080870000040404040444850704844420000000000701010101010101010100e0000000000000000007f4949494949490000000000000000005c6242424242"
+    "420000000000000000003c66424242663c0000000000000000007c66424242667c4040400000000000003e66424242663a0202020000000000003c3220202020200000000000"
+    "000000003c42403c02423c0000000000000010107e10101010100e0000000000000000004242424242463a000000000000000000426624243c18180000000000000000008181"
+    "5a5a5a242400000000000000000066241818182466000000000000000000422224241418080810300000000000007e02041820407e00000000001c101010106010101010100c"
+    "000000001010101010101010101010101000000070101010100c101010101060000000000000000000003946000000000000"
+)

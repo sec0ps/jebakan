@@ -29,809 +29,409 @@
 # =============================================================================
 #!/usr/bin/env python3
 """
-Microsoft SQL Server (MSSQL) service emulator for the honeypot system
+Microsoft SQL Server: TDS 7.x login with password recovery, T-SQL batches against the query
+engine, and xp_cmdshell on a pretend Windows host.
 """
 
-import socket
-import threading
-import logging
-import datetime
-import json
-import os
-import time
-import struct
-import hashlib
+import base64
 import random
-from typing import Dict, List, Any, Tuple, Optional
+import re
+import struct
+import time
 
+from core.fakesql import FakeDB, Result, SQLError
+from core.shell import URL
 from services.base_service import BaseService
 
+COLLATION = b"\x09\x04\xd0\x00\x34"
+BUILD = (15, 0, 4198)
+
+
+def bvar(s):
+    return bytes([len(s)]) + s.encode("utf-16-le")
+
+
+def usvar(s):
+    return struct.pack("<H", len(s)) + s.encode("utf-16-le")
+
+
 class MSSQLService(BaseService):
-    """Microsoft SQL Server service emulator for the honeypot"""
+    name = "mssql"
 
-    def __init__(self, host: str, port: int, config: Dict[str, Any]):
-        """
-        Initialize the MSSQL service
+    def handle(self, sock, sess):
+        MSSQLConn(self, sock, sess).run()
 
-        Args:
-            host: Host IP to bind to
-            port: Port to listen on
-            config: Global configuration dictionary
-        """
-        super().__init__(host, port, config, "mssql")
 
-        # MSSQL specific configurations
-        self.server_version = self.service_config.get("server_version", "Microsoft SQL Server 2019")
-        self.server_name = self.service_config.get("server_name", "SQLSERVER")
-        self.instance_name = self.service_config.get("instance_name", "MSSQLSERVER")
+class MSSQLConn:
+    def __init__(self, svc, sock, sess):
+        self.s, self.sock, self.sess = svc, sock, sess
+        self.server, self.user, self.cmdshell, self.adv = svc.sc["server_name"], "", False, False
+        self.tds72 = True              # 7.2 widened row counts and user types; older clients need the narrow form
+        self.version = f"{svc.sc['server_version']} (RTM-CU21) (KB5025808) - 15.0.4198.2 (X64) \n\tMay 18 2023 21:33:47 \n\tCopyright (C) 2019 Microsoft Corporation\n\tEnterprise Edition (64-bit) on Windows Server 2019 Standard 10.0 <X64> (Build 17763: ) (Hypervisor)\n"
 
-    def handle_client(self, client_socket: socket.socket, address: Tuple[str, int],
-                      connection_data: Dict[str, Any]) -> None:
-        connection_data["data"]["connection_time"] = datetime.datetime.now().isoformat()
-    
-        try:
-            self._handle_prelogin(client_socket)
-            login_packet = self._receive_tds_packet(client_socket)
-            if not login_packet:
-                return
-    
-            username, password = self._parse_login_packet(login_packet)
-    
-            auth_data = {
-                "username": username,
-                "password": password,
-                "timestamp": datetime.datetime.now().isoformat()
-            }
-    
-            connection_data["data"].setdefault("auth_attempts", []).append(auth_data)
-    
-            self.logger.info(f"MSSQL authentication attempt from {address[0]} with username '{username}' and password '{password}'")
-    
-            valid_creds = self.service_config.get("credentials", [])
-            if any(c["username"] == username and c["password"] == password for c in valid_creds):
-                self._send_login_success(client_socket)
-                self._sql_interaction_loop(client_socket, address, connection_data)
-            else:
-                self._send_login_error(client_socket)
-    
-        except Exception as e:
-            self.logger.error(f"Error handling MSSQL client: {e}")
-            connection_data["error"] = str(e)
-        finally:
-            client_socket.close()
+    def recv(self):
+        data, typ = b"", None
+        while True:
+            h = self.s.recvn(self.sock, 8)
+            typ, n = h[0], struct.unpack(">H", h[2:4])[0]
+            if n < 8 or len(data) > 4 << 20:
+                raise EOFError
+            data += self.s.recvn(self.sock, n - 8)
+            if h[1] & 1:
+                return typ, data
 
-    def _handle_prelogin(self, client_socket: socket.socket) -> None:
-        prelogin_packet = self._receive_tds_packet(client_socket)
-        if not prelogin_packet:
+    def send(self, data):
+        size = 4088
+        chunks = [data[i:i + size] for i in range(0, len(data), size)] or [b""]
+        self.sock.sendall(b"".join(struct.pack(">BBHHBB", 4, i == len(chunks) - 1, len(c) + 8, 52, (i + 1) & 255, 0) + c for i, c in enumerate(chunks)))
+
+    # --- tokens -------------------------------------------------------------
+    def done(self, rows=None, more=False, error=False, token=0xfd):
+        return struct.pack("<BHHQ" if self.tds72 else "<BHHI", token, (0x10 if rows is not None else 0) | more | (2 if error else 0), 0xc1, rows or 0)
+
+    def msg(self, num, cls, text, token=0xaa):
+        b = struct.pack("<IBB", num, 1, cls) + usvar(text) + bvar(self.server) + bvar("") + struct.pack("<I" if self.tds72 else "<H", 1)
+        return bytes([token]) + struct.pack("<H", len(b)) + b
+
+    def env(self, typ, new, old=""):
+        b = bytes([typ]) + bvar(new) + bvar(old)
+        return b"\xe3" + struct.pack("<H", len(b)) + b
+
+    def table(self, r):
+        out = b"\x81" + struct.pack("<H", len(r.cols))
+        ints = [bool(r.rows) and all(isinstance(x[i], int) or x[i] is None for x in r.rows) for i in range(len(r.cols))]
+        for i, c in enumerate(r.cols):
+            out += struct.pack("<IH" if self.tds72 else "<HH", 0, 9) + (b"\x26\x08" if ints[i] else b"\xe7" + struct.pack("<H", 8000) + COLLATION) + bvar(c[:128])
+        for row in r.rows:
+            out += b"\xd1"
+            for i, v in enumerate(row):
+                if ints[i]:
+                    out += b"\0" if v is None else b"\x08" + struct.pack("<q", v)
+                elif v is None:
+                    out += b"\xff\xff"
+                else:
+                    b = (v.decode("latin1") if isinstance(v, bytes) else str(v))[:4000].encode("utf-16-le")[:8000]
+                    out += struct.pack("<H", len(b)) + b
+        return out
+
+    # --- login --------------------------------------------------------------
+    def run(self):
+        typ, d = self.recv()
+        if typ == 0x12:
+            sent, i = set(), 0
+            while i + 5 <= len(d) and d[i] != 0xff:
+                sent.add(d[i])
+                i += 5
+            # a real server answers only the options the client raised; 2 = encryption not supported
+            opts = [(t, v) for t, v in ((0, struct.pack(">BBHH", *BUILD, 0)), (1, b"\x02"), (2, b"\0"), (3, b""), (4, b"\0")) if t < 2 or t in sent]
+            body, head, off = b"", b"", 5 * len(opts) + 1
+            for tok, val in opts:
+                head += struct.pack(">BHH", tok, off + len(body), len(val))
+                body += val
+            self.send(head + b"\xff" + body)
+            typ, d = self.recv()
+        if typ != 0x10 or len(d) < 94:
+            self.sess.log("mssql_unexpected_packet", type=typ, raw=d[:64].hex())
             return
-    
-        response = bytearray()
-    
-        # Version
-        response.extend(b'\x00')            # VERSION token
-        response.extend(b'\x00\x08')        # Offset
-        response.extend(b'\x00\x06')        # Length
-    
-        # Encryption
-        response.extend(b'\x01')            # ENCRYPTION token
-        response.extend(b'\x00\x0E')
-        response.extend(b'\x00\x01')
-    
-        # Terminator
-        response.extend(b'\xFF')
-    
-        # Data section
-        # Fake server version: 15.0.2000.5 (SQL Server 2019)
-        response.extend(struct.pack(">I", 0x0F000000))  # Major.Minor
-        response.extend(struct.pack(">H", 2000))        # Build
-        response.extend(b'\x05')                        # Sub-build or patch
-        response.extend(b'\x02')                        # ENCRYPT login only
-    
-        self._send_tds_packet(client_socket, response, 0x04)
 
-    def _parse_login_packet(self, packet: bytes) -> Tuple[str, str]:
+        tds = struct.unpack("<I", d[4:8])[0]
+        self.tds72 = tds >= 0x72000000
+
+        def field(i):
+            o, n = struct.unpack_from("<HH", d, 36 + i * 4)
+            return d[o:o + n * 2]
+        text = lambda b: b.decode("utf-16-le", "replace")
+        host, user, app, dbname = text(field(0)), text(field(1)), text(field(3)), text(field(8))
+        # each byte is nibble-swapped then XORed with 0xA5
+        pw = text(bytes(((b ^ 0xa5) >> 4 | (b ^ 0xa5) << 4) & 255 for b in field(2)))
+        self.sess.log("mssql_client", host=host, app=app, database=dbname)
+        if d[25] & 0x80 and not user:
+            self.sess.log("mssql_integrated_auth", kind="auth", username=host)
+            return self.send(self.msg(18452, 14, "Login failed. The login is from an untrusted domain and cannot be used with Integrated authentication.") + self.done(error=True))
+        if not self.s.login(self.sess, user, pw, client_host=host, app=app):
+            return self.send(self.msg(18456, 14, f"Login failed for user '{user}'.") + self.done(error=True))
+        self.user = user
+        self.sa = user.lower() == "sa"
+        self.db = FakeDB(self.s.config["deception"]["seed"], ["master", "tempdb", "model", "msdb", "finance", "hr", "portal", "sys"],
+                         {"version": self.version, "servername": self.server, "servicename": self.s.sc["instance_name"], "spid": "52", "language": "us_english", "rowcount": "0", "trancount": "0", "hostname": self.server, "microsoftversion": "251662438"},
+                         {"system_user": (0, lambda: user), "suser_sname": (0, lambda: user), "suser_name": (0, lambda: user), "user_name": (0, lambda: "dbo" if self.sa else user),
+                          "host_name": (0, lambda: host), "is_srvrolemember": (-1, lambda r, *a: int(self.sa or r.lower() == "public")), "is_member": (1, lambda r: int(self.sa)),
+                          "serverproperty": (1, self.prop), "has_dbaccess": (1, lambda n: 1), "has_perms_by_name": (-1, lambda *a: int(self.sa)), "object_id": (-1, lambda *a: 245575913)})
+        self.db.names = [n for n in self.db.names if n != "sys"]
+        self.db.db.set_authorizer(None)
+        self.db.db.execute("DELETE FROM sys.databases WHERE name='sys'")
+        self.db.db.execute("DELETE FROM master.sysdatabases WHERE name='sys'")
+        self.db.db.set_authorizer(self.db._auth)
+        self.db.current = dbname if dbname in self.db.names else "master"
+        name = "Microsoft SQL Server"
+        ack = b"\x01" + struct.pack(">I", min(tds, 0x74000004)) + bvar(name) + struct.pack(">BBH", *BUILD)
+        coll = b"\x07\x05" + COLLATION + b"\0"
         try:
-            pos = 36
-            pos += 4  # Skip hostname offset
-        
-            def safe_unpack(offset):
-                if offset + 2 > len(packet):
-                    raise ValueError(f"Packet too short to unpack at offset {offset}")
-                return struct.unpack("<H", packet[offset:offset + 2])[0]
-        
-            username_offset = safe_unpack(pos)
-            pos += 2
-            username_len = safe_unpack(pos)
-            pos += 2
-        
-            password_offset = safe_unpack(pos)
-            pos += 2
-            password_len = safe_unpack(pos)
-            pos += 2
-        
-            # Add extra validation to prevent index errors
-            if (username_offset + username_len * 2 > len(packet) or 
-                password_offset + password_len * 2 > len(packet)):
-                self.logger.warning("Invalid offsets in login packet")
-                return "", ""
-                
-            username_bytes = packet[username_offset:username_offset + username_len * 2]
-            password_bytes = packet[password_offset:password_offset + password_len * 2]
-        
-            username = username_bytes.decode("utf-16-le", errors="ignore")
-            password = self._decode_tds_password(password_bytes)
-        
-            self.logger.debug(f"Extracted username: {username}")
-            return username, password
-        
-        except Exception as e:
-            self.logger.error(f"Exception in _parse_login_packet: {e}")
-            return "", ""
-    
-    def _decode_tds_password(self, data: bytes) -> str:
-        result = bytearray()
-        for b in data:
-            xored = b ^ 0xA5
-            swapped = ((xored & 0x0F) << 4) | ((xored & 0xF0) >> 4)
-            result.append(swapped)
-        try:
-            return result.decode('utf-16-le')
-        except UnicodeDecodeError:
-            return "<decode error>"
+            self.send(self.env(1, self.db.current, "master") + self.msg(5701, 0, f"Changed database context to '{self.db.current}'.", 0xab)
+                      + b"\xe3" + struct.pack("<H", len(coll)) + coll + b"\xad" + struct.pack("<H", len(ack)) + ack + self.env(4, "4096", "4096") + self.done())
+            self.loop()
+        finally:
+            self.db.close()
 
-    def _send_login_error(self, client_socket: socket.socket) -> None:
-        """
-        Send MSSQL login error response
+    def prop(self, n):
+        return {"productversion": "15.0.4198.2", "edition": "Enterprise Edition (64-bit)", "productlevel": "RTM", "servername": self.server, "machinename": self.server,
+                "instancename": None, "isintegratedsecurityonly": 0, "isclustered": 0, "engineedition": 3}.get(str(n).lower())
 
-        Args:
-            client_socket: Client socket object
-        """
-        # Build an error message packet
-        error_message = "Login failed for user. The user is not associated with a trusted SQL Server connection."
-
-        # TDS token for error message
-        token = 0xAA  # ERROR token
-
-        # Create the error message packet
-        packet = bytearray()
-        packet.append(token)  # Token type
-
-        # Error number (4 bytes) - 18456 is "Login failed"
-        packet.extend(struct.pack("<I", 18456))
-
-        # State (1 byte)
-        packet.append(1)
-
-        # Class (1 byte) - 14 is login error
-        packet.append(14)
-
-        # Message length (2 bytes, in Unicode characters)
-        packet.extend(struct.pack("<H", len(error_message)))
-
-        # Message (Unicode)
-        packet.extend(error_message.encode('utf-16-le'))
-
-        # Server name length (1 byte)
-        packet.append(len(self.server_name))
-
-        # Server name
-        packet.extend(self.server_name.encode('utf-8'))
-
-        # Procedure name length (1 byte)
-        packet.append(0)
-
-        # Line number (4 bytes)
-        packet.extend(struct.pack("<I", 1))
-
-        # Send the error packet
-        self._send_tds_packet(client_socket, packet, 0x04)  # 0x04 = TDS response
-
-    def _receive_tds_packet(self, client_socket: socket.socket) -> bytes:
-        try:
-            # Set a reasonable timeout
-            client_socket.settimeout(5.0)
-            
-            # Receive TDS packet header (8 bytes)
-            header = b""
-            bytes_received = 0
-            while bytes_received < 8:
-                chunk = client_socket.recv(8 - bytes_received)
-                if not chunk:
-                    self.logger.warning("Connection closed while receiving header")
-                    return b""
-                header += chunk
-                bytes_received += len(chunk)
-            
-            if len(header) < 8:
-                self.logger.warning(f"Incomplete TDS header received: {len(header)} bytes")
-                return b""
-            
-            # Parse packet length (2 bytes at offset 2)
-            # Keep the original format that was working
-            length = struct.unpack(">H", header[2:4])[0]
-            
-            # Sanity check for length
-            if length < 8 or length > 32768:
-                self.logger.warning(f"Invalid TDS packet length: {length}")
-                return b""
-            
-            # Receive packet data
-            data = b""
-            remaining = length - 8  # Subtract header size
-            
-            while remaining > 0:
-                chunk = client_socket.recv(min(remaining, 4096))  # Read in chunks
-                if not chunk:
-                    self.logger.warning(f"Connection closed while receiving data")
-                    break
-                data += chunk
-                remaining -= len(chunk)
-            
-            return data
-                
-        except socket.timeout:
-            self.logger.warning("Socket timeout while receiving TDS packet")
-            return b""
-        except Exception as e:
-            self.logger.error(f"Error receiving TDS packet: {e}")
-            return b""
-
-    def _send_tds_packet(self, client_socket: socket.socket, data: bytes, packet_type: int) -> None:
-        """
-        Send a TDS packet
-    
-        Args:
-            client_socket: Client socket object
-            data: Packet data
-            packet_type: TDS packet type
-        """
-        try:
-            # Calculate total packet length
-            length = len(data) + 8  # Data + header
-    
-            # Create TDS packet header (8 bytes)
-            header = bytearray()
-            header.append(packet_type)  # Packet type
-            header.append(0x01)  # Status: EOM (End Of Message)
-            header.extend(struct.pack(">H", length))  # Keep original format
-            header.extend(b'\x00\x00')  # SPID (Server Process ID)
-            header.append(0x00)  # Packet ID
-            header.append(0x00)  # Window
-    
-            # Send packet header and data
-            self.logger.debug(f"TDS SEND: type={packet_type}, len={len(data)}")
-            client_socket.sendall(header + data)
-    
-        except Exception as e:
-            self.logger.error(f"Error sending TDS packet: {e}")
-
-    def _send_login_success(self, client_socket: socket.socket) -> None:
-        """Simulate a successful MSSQL login."""
-        token = 0xAD  # Hypothetical success token
-        packet = bytearray()
-        packet.append(token)
-        packet.extend(b'\x00\x00\x00\x00')  # Dummy data
-        self._send_tds_packet(client_socket, packet, 0x04)
-
-    def _sql_interaction_loop(self, client_socket: socket.socket, address: Tuple[str, int],
-                              connection_data: Dict[str, Any]) -> None:
-        try:
-            self.logger.info(f"Sending SQL login banner to {address[0]}")
-            headers, rows = self._generate_fake_sql_response("welcome")
-            self._send_fake_result(client_socket, headers, rows)
-    
-            while True:
-                command = self._receive_sql_command(client_socket)
-                if not command:
-                    break
-    
-                connection_data["data"].setdefault("sql_commands", []).append({
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "command": command
-                })
-    
-                self.logger.info(f"SQL command from {address[0]}: {command}")
-    
-                headers, rows = self._generate_fake_sql_response(command)
-                self._send_fake_result(client_socket, headers, rows)
-    
-        except Exception as e:
-            self.logger.error(f"Error in SQL interaction: {e}")
-
-    def _receive_sql_command(self, client_socket: socket.socket) -> str:
-        """
-        Receive SQL command from client
-        
-        Args:
-            client_socket: Client socket object
-            
-        Returns:
-            SQL command string
-        """
-        try:
-            data = self._receive_tds_packet(client_socket)
-            if not data:
-                return ""
-            
-            # SQL commands in TDS format typically start with a command token
-            # Skip the first byte (token) and return the actual SQL command
-            if len(data) > 1:
-                # Look for string-like data (typically after token byte)
-                for i in range(len(data)):
-                    if 32 <= data[i] < 127:  # Printable ASCII range
-                        sql = data[i:].decode('utf-8', errors='ignore').strip()
-                        # Clean up any null terminators or control characters
-                        sql = ''.join(char for char in sql if 32 <= ord(char) < 127 or char in '\r\n\t')
-                        return sql
-            
-            return data.decode('utf-8', errors='ignore').strip()
-            
-        except Exception as e:
-            self.logger.error(f"Error receiving SQL command: {e}")
-            return ""
-    
-    def _send_fake_result(self, client_socket: socket.socket, headers: List[str], rows: List[List[str]]) -> None:
-        try:
-            packet = bytearray()
-            
-            # --- COLMETADATA ---
-            packet.append(0x81)  # COLMETADATA token
-            
-            # Column count - must match exact format expected by Metasploit
-            num_columns = len(headers)
-            packet.extend(struct.pack("<H", num_columns))
-            
-            # Column definitions
-            for col_name in headers:
-                # UserType (2 bytes) and Flags (2 bytes)
-                packet.extend(b'\x00\x00\x00\x00')
-                
-                # Data type - use NVARCHAR (0xE7) for compatibility
-                packet.append(0xE7)
-                
-                # Max length (2 bytes)
-                packet.extend(struct.pack("<H", 4000))
-                
-                # Collation (5 bytes)
-                packet.extend(b'\x09\x04\xD0\x00\x34')
-                
-                # Column name length and value
-                col_name_bytes = col_name.encode('utf-16-le')
-                name_len = len(col_name)
-                if name_len > 255:  # Ensure valid length byte
-                    name_len = 255
-                packet.append(name_len)
-                packet.extend(col_name_bytes)
-            
-            # --- ROW(s) ---
-            for row_data in rows:
-                packet.append(0xD1)  # ROW token
-                
-                # For each column in the row
-                for i, value in enumerate(row_data):
-                    if i >= num_columns:  # Safety check
-                        break
-                        
-                    # For NVARCHAR, encode as UTF-16LE
-                    value_bytes = value.encode('utf-16-le')
-                    value_len = len(value_bytes)
-                    
-                    # Length prefix (2 bytes for NVARCHAR)
-                    packet.extend(struct.pack("<H", value_len))
-                    
-                    # Value
-                    packet.extend(value_bytes)
-            
-            # --- DONE ---
-            packet.append(0xFD)  # DONE token
-            packet.extend(struct.pack("<H", 0))   # Status - DONE_FINAL
-            packet.extend(struct.pack("<H", 0))   # CurCmd
-            packet.extend(struct.pack("<I", len(rows)))  # Row count (4 bytes)
-            
-            # Send the packet
-            self._send_tds_packet(client_socket, packet, 0x04)
-            
-        except Exception as e:
-            self.logger.error(f"Error sending fake result: {e}")
-
-    def _generate_fake_sql_response(self, command: str) -> Tuple[List[str], List[List[str]]]:
-        """
-        Generate appropriate responses for SQL commands based on common attack patterns
-        
-        Args:
-            command: SQL command string
-            
-        Returns:
-            Tuple of (headers, rows)
-        """
-        command_lower = command.lower().strip()
-        self.logger.debug(f"Processing SQL command: {command_lower}")
-        
-        # --- SERVER INFORMATION QUERIES ---
-        
-        # Version information
-        if "@@version" in command_lower:
-            return (
-                ["version"],
-                [["Microsoft SQL Server 2019 (RTM-CU21) - 15.0.4198.2 (X64) Enterprise Edition on Windows Server 2019 Standard 10.0 (Build 17763: ) (Hypervisor)"]]
-            )
-        
-        # Server name - exact match for Metasploit
-        elif command_lower == "select @@servername":
-            return (
-                ["@@SERVERNAME"],
-                [[self.server_name]]
-            )
-        
-        # Database listing - exact match for Metasploit format
-        elif command_lower == "select name from master..sysdatabases":
-            return (
-                ["name"],
-                [
-                    ["master"],
-                    ["tempdb"],
-                    ["model"],
-                    ["msdb"],
-                    ["finance"]
-                ]
-            )
-        
-        # Table listing - exact match for Metasploit format
-        elif "select name,id from " in command_lower and "..sysobjects where xtype = 'u'" in command_lower:
-            db_name = command_lower.split("select name,id from ")[1].split("..")[0]
-            return (
-                ["name", "id"],
-                [
-                    ["users", "1001"],
-                    ["accounts", "1002"],
-                    ["customers", "1003"],
-                    ["orders", "1004"],
-                    ["payments", "1005"]
-                ]
-            )
-        
-        # Column information - exact match for Metasploit format
-        elif "select syscolumns.name,systypes.name,syscolumns.length from " in command_lower and "syscolumns join " in command_lower:
-            # Extract table ID from the query
-            table_id = "1001"  # Default
-            if "where syscolumns.id=" in command_lower:
-                table_id = command_lower.split("where syscolumns.id=")[1].strip()
-            
-            if table_id == "1001":  # users table
-                return (
-                    ["name", "name", "length"],
-                    [
-                        ["id", "int", "4"],
-                        ["username", "varchar", "50"],
-                        ["password", "varchar", "100"],
-                        ["email", "varchar", "100"]
-                    ]
-                )
-            elif table_id == "1002":  # accounts table
-                return (
-                    ["name", "name", "length"],
-                    [
-                        ["account_id", "int", "4"],
-                        ["user_id", "int", "4"],
-                        ["balance", "decimal", "10"],
-                        ["account_type", "varchar", "20"]
-                    ]
-                )
+    # --- batches ------------------------------------------------------------
+    def loop(self):
+        while True:
+            typ, d = self.recv()
+            if typ == 6:                                 # attention: client cancelled
+                self.send(struct.pack("<BHHQ" if self.tds72 else "<BHHI", 0xfd, 0x20, 0, 0))
+                continue
+            if typ == 0x0e:                              # transaction manager request
+                self.send(self.done())
+                continue
+            if self.tds72 and len(d) >= 4 and struct.unpack("<I", d[:4])[0] == 22 and len(d) >= 22:
+                d = d[22:]                               # ALL_HEADERS, TDS 7.2 and later
+            if typ == 3:
+                q = self.rpc(d)
+                if q is None:
+                    self.sess.log("mssql_unsupported_rpc", raw=d[:200].hex())
+                    self.send(self.msg(2812, 16, "Could not find stored procedure.") + self.done(error=True))
+                    continue
+            elif typ == 1:
+                q = d.decode("utf-16-le", "replace")
             else:
-                return (
-                    ["name", "name", "length"],
-                    [
-                        ["id", "int", "4"],
-                        ["name", "varchar", "50"],
-                        ["description", "varchar", "200"]
-                    ]
-                )
-        
-        # SQL Server instance info
-        elif "select serverproperty" in command_lower:
-            if "productversion" in command_lower:
-                return (["ProductVersion"], [["15.0.4198.2"]])
-            elif "edition" in command_lower:
-                return (["Edition"], [["Enterprise Edition"]])
-            elif "productlevel" in command_lower:
-                return (["ProductLevel"], [["RTM"]])
-            elif "servername" in command_lower:
-                return (["ServerName"], [[self.server_name]])
+                self.sess.log("mssql_unexpected_packet", type=typ)
+                return
+            self.sess.command(q[:8000], "mssql_query")
+            self.batch(q, 0xfe if typ == 3 else 0xfd)
+
+    @staticmethod
+    def rpc(d):
+        """Turn a remote procedure call into the batch it stands for. None if it uses types we do not read."""
+        pos = 0
+
+        def take(n):
+            nonlocal pos
+            if n < 0 or pos + n > len(d):
+                raise ValueError
+            pos += n
+            return d[pos - n:pos]
+        u16 = lambda: struct.unpack("<H", take(2))[0]
+        try:
+            n = u16()
+            proc = {10: "sp_executesql", 12: "sp_execute", 13: "sp_prepexec", 11: "sp_prepare"}.get(u16(), "") if n == 0xffff else take(n * 2).decode("utf-16-le", "replace")
+            take(2)
+            params = []
+            while pos < len(d) and len(params) < 200 and d[pos] not in (0x80, 0xff):
+                name = take(take(1)[0] * 2).decode("utf-16-le", "replace")
+                take(1)
+                t = take(1)[0]
+                if t in (0xe7, 0xa7, 0xef, 0xaf):
+                    big = u16() == 0xffff
+                    take(5)
+                    if big:                              # MAX types arrive in chunks
+                        total, raw = struct.unpack("<Q", take(8))[0], b""
+                        while total != 0xffffffffffffffff:
+                            c = struct.unpack("<I", take(4))[0]
+                            if not c:
+                                break
+                            raw += take(c)
+                        v = None if total == 0xffffffffffffffff else raw
+                    else:
+                        n = u16()
+                        v = None if n == 0xffff else take(n)
+                    v = v if v is None else v.decode("utf-16-le" if t in (0xe7, 0xef) else "latin1", "replace")
+                elif t in (0x26, 0x68, 0x6d):
+                    take(1)
+                    raw = take(take(1)[0])
+                    v = None if not raw else struct.unpack("<f" if len(raw) == 4 else "<d", raw)[0] if t == 0x6d else int.from_bytes(raw, "little", signed=t == 0x26)
+                else:
+                    return None
+                params.append((name, v))
+        except (ValueError, struct.error):
+            return None
+        lit = lambda v: "NULL" if v is None else "'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v)
+        if proc.lower() in ("sp_executesql", "sp_prepexec"):
+            texts = [i for i, (_, v) in enumerate(params) if isinstance(v, str)]
+            if not texts:
+                return None
+            i = texts[0] if proc.lower() == "sp_executesql" else texts[min(1, len(texts) - 1)]
+            vals = {k.lower(): lit(v) for k, v in params if k}
+            return re.sub(r"@\w+", lambda m: vals.get(m[0].lower(), m[0]), params[i][1])
+        return f"exec {proc} " + ", ".join(lit(v) for _, v in params) if proc else None
+
+    @staticmethod
+    def split(q):
+        out, cur, quote = [], "", False
+        for c in q:
+            if c == "'":
+                quote = not quote
+            if c == ";" and not quote:
+                out.append(cur)
+                cur = ""
             else:
-                return (["Value"], [["1"]])
-        
-        # Host information
-        elif "xp_msver" in command_lower:
-            return (
-                ["Index", "Name", "Internal_Value", "Character_Value"],
-                [
-                    ["1", "ProductName", "0", "Microsoft SQL Server"],
-                    ["2", "ProductVersion", "0", "15.0.4198.2"],
-                    ["3", "Language", "1033", "English (United States)"],
-                    ["4", "Platform", "0", "NT x64"],
-                    ["5", "Comments", "0", "Enterprise Edition"]
-                ]
-            )
-        
-        # Host system info
-        elif "host_name()" in command_lower or "@@hostname" in command_lower:
-            return (["host_name"], [["SQL-PROD-01"]])
-                
-        # Current user info
-        elif "current_user" in command_lower or "system_user" in command_lower or "user_name()" in command_lower:
-            return (["CurrentUser"], [["dbo"]])
-        
-        # Language settings
-        elif "@@language" in command_lower:
-            return (["Language"], [["us_english"]])
-        
-        # --- PRIVILEGE AND ROLE CHECKING ---
-        
-        # Admin role check
-        elif "is_srvrolemember" in command_lower and "sysadmin" in command_lower:
-            return (
-                ["IsSysAdmin"],
-                [["0"]]  # Return 0 to indicate non-admin (makes attacker work harder)
-            )
-        
-        # Permissions check
-        elif "has_perms_by_name" in command_lower or "has_dbaccess" in command_lower:
-            return (["Permission"], [["1"]])  # Indicate some permissions to keep attacker interested
-        
-        # User role enumeration
-        elif "select" in command_lower and "sys.server_role_members" in command_lower:
-            return (
-                ["role_principal_id", "member_principal_id"],
-                [
-                    ["3", "5"],
-                    ["3", "7"],
-                    ["4", "6"]
-                ]
-            )
-        
-        # User list
-        elif ("select" in command_lower and "sys.server_principals" in command_lower) or "sp_helplogins" in command_lower:
-            return (
-                ["name", "principal_id", "type", "type_desc", "create_date"],
-                [
-                    ["sa", "1", "S", "SQL_LOGIN", "2022-01-01"],
-                    ["NT AUTHORITY\\SYSTEM", "2", "U", "WINDOWS_LOGIN", "2022-01-01"],
-                    ["NT SERVICE\\SQLSERVERAGENT", "3", "U", "WINDOWS_LOGIN", "2022-01-01"],
-                    ["domain\\sqladmin", "4", "U", "WINDOWS_LOGIN", "2022-01-01"],
-                    ["app_user", "5", "S", "SQL_LOGIN", "2022-05-15"]
-                ]
-            )
-        
-        # Authentication mode
-        elif "select" in command_lower and "serverproperty" in command_lower and "isintegratedsecurityonly" in command_lower:
-            return (["IsIntegratedSecurityOnly"], [["0"]])  # Mixed mode auth
-        
-        # --- DATABASE ENUMERATION ---
-        
-        # More comprehensive database listing
-        elif "sys.databases" in command_lower:
-            return (
-                ["name", "database_id", "create_date", "compatibility_level", "state"],
-                [
-                    ["master", "1", "2022-01-01", "150", "0"],
-                    ["tempdb", "2", "2022-01-01", "150", "0"],
-                    ["model", "3", "2022-01-01", "150", "0"], 
-                    ["msdb", "4", "2022-01-01", "150", "0"],
-                    ["finance", "5", "2023-03-11", "150", "0"],
-                    ["hr", "6", "2023-04-22", "150", "0"],
-                    ["customer", "7", "2023-06-10", "150", "0"]
-                ]
-            )
-        
-        # Default database for the current connection
-        elif "db_name()" in command_lower:
-            return (["db_name"], [["master"]])
-        
-        # Database files
-        elif "sys.database_files" in command_lower or "sysfiles" in command_lower:
-            return (
-                ["name", "file_id", "type", "physical_name"],
-                [
-                    ["master", "1", "0", "C:\\Program Files\\Microsoft SQL Server\\MSSQL15.MSSQLSERVER\\MSSQL\\DATA\\master.mdf"],
-                    ["mastlog", "2", "1", "C:\\Program Files\\Microsoft SQL Server\\MSSQL15.MSSQLSERVER\\MSSQL\\DATA\\mastlog.ldf"]
-                ]
-            )
-        
-        # --- TABLE ENUMERATION ---
-        
-        # General sysobjects query - used in many attack scripts
-        elif "sysobjects" in command_lower:
-            return (
-                ["name", "id", "xtype", "uid"],
-                [
-                    ["users", "1001", "U", "1"],
-                    ["accounts", "1002", "U", "1"],
-                    ["customers", "1003", "U", "1"],
-                    ["orders", "1004", "U", "1"],
-                    ["payments", "1005", "U", "1"],
-                    ["employees", "1006", "U", "1"],
-                    ["audit_log", "1007", "U", "1"],
-                    ["config", "1008", "U", "1"],
-                    ["dt_addtabletocontents", "2001", "P", "1"],  # Adding stored procedures
-                    ["sp_configure", "2002", "P", "1"]
-                ]
-            )
-        
-        # Column information - critical for schema dump and data exfiltration
-        elif "information_schema.columns" in command_lower or "syscolumns" in command_lower:
-            # Provide realistic schema information to track attacker's interest
-            return (
-                ["TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH"],
-                [
-                    ["master", "dbo", "users", "id", "int", "4"],
-                    ["master", "dbo", "users", "username", "nvarchar", "50"],
-                    ["master", "dbo", "users", "password", "nvarchar", "100"],
-                    ["master", "dbo", "users", "email", "nvarchar", "100"],
-                    ["master", "dbo", "users", "created_date", "datetime", "8"],
-                    ["master", "dbo", "accounts", "account_id", "int", "4"],
-                    ["master", "dbo", "accounts", "user_id", "int", "4"],
-                    ["master", "dbo", "accounts", "balance", "decimal", "10"],
-                    ["master", "dbo", "accounts", "account_type", "nvarchar", "20"],
-                    ["master", "dbo", "employees", "employee_id", "int", "4"],
-                    ["master", "dbo", "employees", "first_name", "nvarchar", "50"],
-                    ["master", "dbo", "employees", "last_name", "nvarchar", "50"],
-                    ["master", "dbo", "employees", "salary", "decimal", "10"],
-                    ["master", "dbo", "employees", "ssn", "nvarchar", "20"]
-                ]
-            )
-        
-        # --- SYSTEM COMMANDS AND EXTENDED PROCEDURES ---
-        
-        # xp_cmdshell - commonly used for command execution
-        elif "xp_cmdshell" in command_lower:
-            if "dir" in command_lower or "ls" in command_lower:
-                return (
-                    ["output"],
-                    [
-                        [" Volume in drive C has no label."],
-                        [" Volume Serial Number is 1234-5678"],
-                        [""],
-                        [" Directory of C:\\Program Files\\Microsoft SQL Server\\MSSQL15.MSSQLSERVER\\MSSQL"],
-                        [""],
-                        ["01/01/2022  08:00 AM    <DIR>          DATA"],
-                        ["01/01/2022  08:00 AM    <DIR>          Backup"],
-                        ["01/01/2022  08:00 AM    <DIR>          Log"],
-                        ["               0 File(s)              0 bytes"],
-                        ["               3 Dir(s)  50,123,294,720 bytes free"]
-                    ]
-                )
-            elif "whoami" in command_lower:
-                return (["output"], [["nt service\\mssqlserver"]])
-            elif "ipconfig" in command_lower:
-                return (
-                    ["output"],
-                    [
-                        ["Windows IP Configuration"],
-                        [""],
-                        ["Ethernet adapter Ethernet:"],
-                        [""],
-                        ["   Connection-specific DNS Suffix  . : domain.local"],
-                        ["   IPv4 Address. . . . . . . . . . . : 10.0.0.25"],
-                        ["   Subnet Mask . . . . . . . . . . . : 255.255.255.0"],
-                        ["   Default Gateway . . . . . . . . . : 10.0.0.1"]
-                    ]
-                )
+                cur += c
+        out.append(cur)
+        final = []
+        for s in out:                                    # T-SQL needs no semicolon between lines
+            final += re.split(r"\n\s*(?=(?:exec|execute|select|insert|update|delete|use|set|declare|reconfigure|drop|create)\b)", s, flags=re.I) if "'" not in s or s.count("'") % 2 == 0 else [s]
+        return [s.strip() for s in final if s.strip()][:200]
+
+    def batch(self, q, last):
+        q = re.sub(r"/\*.*?\*/", " ", q, flags=re.S)
+        q = re.sub(r"--[^\n]*", " ", q)
+        out, stmts = b"", self.split(q)
+        for i, st in enumerate(stmts):
+            try:
+                r = self.statement(st)
+            except SQLError as e:
+                m = str(e)
+                num, cls, text = {"table": (208, 16, f"Invalid object name '{m}'."), "column": (207, 16, f"Invalid column name '{m}'."),
+                                  "function": (195, 15, f"'{m}' is not a recognized built-in function name."), "proc": (2812, 16, f"Could not find stored procedure '{m}'."),
+                                  "database": (911, 16, f"Database '{m}' does not exist. Make sure that the name is entered correctly."),
+                                  "readonly": (262, 14, "The user does not have permission to perform this action."),
+                                  "off": (15281, 16, "SQL Server blocked access to procedure 'sys.xp_cmdshell' of component 'xp_cmdshell' because this component is turned off as part of the security configuration for this server. A system administrator can enable the use of 'xp_cmdshell' by using sp_configure.")
+                                  }.get(e.code, (102, 15, f"Incorrect syntax near '{(m.split() or [''])[0][:60]}'."))
+                self.send(out + self.msg(num, cls, text) + self.done(error=True, token=last))
+                return
+            if isinstance(r, bytes):
+                out += r
+                r = Result()
+            more = i < len(stmts) - 1
+            if r.cols is not None:
+                out += self.table(r) + self.done(len(r.rows), more=more, token=last if not more else 0xfd)
             else:
-                return (
-                    ["output"],
-                    [["Access denied. The xp_cmdshell procedure is disabled on this server."]]
-                )
-        
-        # xp_dirtree - used for UNC path injection and SMB hash capture
-        elif "xp_dirtree" in command_lower:
-            if "\\\\evil" in command_lower or "\\\\10." in command_lower or "\\\\192." in command_lower:
-                # Track potential UNC path injection attempts
-                self.logger.warning(f"Possible UNC path injection attempt: {command}")
-                return (["subdirectory", "depth", "is_file"], [])  # Empty result
-            else:
-                return (
-                    ["subdirectory", "depth", "is_file"],
-                    [
-                        ["Program Files", "1", "0"],
-                        ["Windows", "1", "0"],
-                        ["Users", "1", "0"],
-                        ["temp", "1", "0"]
-                    ]
-                )
-        
-        # Other common extended procedures
-        elif "xp_regread" in command_lower:
-            return (["Value"], [["0"]])
-        elif "sp_oacreate" in command_lower:
-            return (["Return Value"], [["0"]])
-        elif "sp_configure" in command_lower:
-            if "show advanced" in command_lower:
-                return (
-                    ["name", "minimum", "maximum", "config_value", "run_value"],
-                    [
-                        ["xp_cmdshell", "0", "1", "0", "0"],
-                        ["remote access", "0", "1", "1", "1"],
-                        ["allow updates", "0", "1", "0", "0"],
-                        ["max text repl size", "0", "2147483647", "65536", "65536"]
-                    ]
-                )
-            else:
-                return (["Value"], [["0"]])
-        
-        # --- DATA QUERIES ---
-        
-        # Common table queries - simulate sensitive data to log attackers' intent
-        elif "from users" in command_lower:
-            return (
-                ["id", "username", "password", "email", "created_date"],
-                [
-                    ["1", "admin", "hashed_password_1", "admin@example.com", "2022-01-01"],
-                    ["2", "jsmith", "hashed_password_2", "jsmith@example.com", "2022-02-15"],
-                    ["3", "mjones", "hashed_password_3", "mjones@example.com", "2022-03-22"],
-                    ["4", "dkim", "hashed_password_4", "dkim@example.com", "2022-05-10"]
-                ]
-            )
-        elif "from employees" in command_lower:
-            return (
-                ["employee_id", "first_name", "last_name", "hire_date", "salary"],
-                [
-                    ["1", "John", "Smith", "2020-06-15", "75000.00"],
-                    ["2", "Mary", "Jones", "2019-03-22", "82000.00"],
-                    ["3", "David", "Kim", "2021-11-10", "65000.00"],
-                    ["4", "Sarah", "Lee", "2018-08-05", "92000.00"]
-                ]
-            )
-        elif "from accounts" in command_lower:
-            return (
-                ["account_id", "user_id", "balance", "account_type", "created_date"],
-                [
-                    ["1001", "1", "25000.00", "checking", "2022-01-05"],
-                    ["1002", "1", "100000.00", "savings", "2022-01-05"],
-                    ["1003", "2", "5250.75", "checking", "2022-02-20"],
-                    ["1004", "3", "12750.25", "checking", "2022-04-01"]
-                ]
-            )
-        
-        # --- SQLMAP AND INJECTION TESTING ---
-        
-        # SQLMap detection and information queries
-        elif any(marker in command_lower for marker in ["@@payload", "sqlmap", "waitfor delay", "sleep(", "benchmark("]):
-            self.logger.warning(f"Possible SQL injection attack detected: {command}")
-            return (["result"], [["Query processed. No results to display."]])
-        
-        # Error-based injection test
-        elif any(marker in command_lower for marker in ["convert(", "cast(", "db_name(", "concat(", "error"]):
-            return (["Error"], [["Incorrect syntax near the keyword."]])
-        
-        # Union-based injection fingerprinting
-        elif "union" in command_lower and "select" in command_lower:
-            self.logger.warning(f"Possible UNION-based SQL injection attempt: {command}")
-            return (["Error"], [["All queries in a SQL statement containing a UNION operator must have an equal number of expressions."]])
-        
-        # Login failed count - specifically for Metasploit login scanners
-        elif "select" in command_lower and "count" in command_lower and "login failed" in command_lower:
-            return (["count"], [["15"]])
-        
-        # --- DEFAULT FALLBACKS ---
-        
-        # Generic SELECT query response
-        elif "select" in command_lower:
-            return (
-                ["result"],
-                [["Query processed. 0 rows affected."]]
-            )
-        
-        # Generic UPDATE/INSERT/DELETE response
-        elif any(op in command_lower for op in ["update ", "insert ", "delete "]):
-            return (
-                ["result"],
-                [["Command completed. 0 rows affected."]]
-            )
-        
-        # Generic error for invalid commands
+                out += self.done(r.affected or None, more=more, token=last if not more else 0xfd)
+        self.send(out or self.done(token=last))
+
+    def statement(self, q):
+        low = q.lower()
+        verb = low.split(None, 1)[0]
+        if verb in ("insert", "update", "delete", "drop", "create", "alter", "truncate", "backup", "restore") and self.s.level != "high":
+            raise SQLError("readonly", "")
+        if verb in ("drop", "delete", "truncate"):
+            self.sess.log("mssql_destructive_query", kind="attack", query=q[:4000])
+        if verb == "use":
+            n = q[3:].strip(" []\"")
+            if n.lower() not in self.db.names:
+                raise SQLError("database", n)
+            old, self.db.current = self.db.current, n.lower()
+            return self.env(1, n, old) + self.msg(5701, 0, f"Changed database context to '{n}'.", 0xab)
+        if verb == "waitfor":
+            m = re.search(r"'(?:(\d+):(\d+):)?(\d+)", q)
+            if m:
+                time.sleep(min(int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3]), 10))
+            return Result()
+        if verb in ("set", "reconfigure", "declare", "begin", "commit", "rollback", "grant", "deny", "revoke", "go", "end", "print"):
+            return Result()
+        if verb == "if":
+            return Result()
+        m = re.match(r"(?:exec(?:ute)?\s+)?((?:\w*\.){0,2}(?:sp_|xp_)\w+)\s*(.*)$", q, re.I | re.S)
+        if m:
+            return self.proc(m[1].split(".")[-1].lower(), m[2])
+        if verb in ("exec", "execute"):
+            m = re.match(r"exec(?:ute)?\s*\(\s*N?'(.*)'\s*\)", q, re.I | re.S)
+            if m:
+                return self.statement(m[1].replace("''", "'"))
+            raise SQLError("proc", (q.split() + [""])[1][:60])
+        q = re.sub(r"\b(system_user|current_user)\b(?!\s*\()", "system_user()", q, flags=re.I)
+        q = re.sub(r"\bN'", "'", q)
+        q = re.sub(r"\bconvert\s*\(\s*\w+(?:\(\w+\))?\s*,\s*([^,()]+(?:\([^()]*\))?)(?:\s*,\s*\d+)?\s*\)", r"\1", q, flags=re.I)
+        return self.db.execute(q)
+
+    def proc(self, name, args):
+        strs = [s.replace("''", "'") for s in re.findall(r"N?'((?:[^']|'')*)'", args)]
+        if name == "sp_configure":
+            opt = strs[0].lower() if strs else ""
+            val = re.search(r",\s*(?:@configvalue\s*=\s*)?'?(\d+)", args)
+            if val:
+                self.sess.log("mssql_config_change", kind="attack", option=opt, value=val[1])
+                if not self.sa or self.s.level != "high":
+                    raise SQLError("readonly", "")
+                if "xp_cmdshell" in opt:
+                    self.cmdshell = val[1] != "0"
+                return self.msg(15457, 0, f"Configuration option '{opt}' changed from {1 - int(val[1] != '0')} to {val[1]}. Run the RECONFIGURE statement to install.", 0xab)
+            return Result(["name", "minimum", "maximum", "config_value", "run_value"], [(opt or "xp_cmdshell", 0, 1, int(self.cmdshell), int(self.cmdshell))])
+        if name == "xp_cmdshell":
+            cmd = strs[0] if strs else ""
+            self.sess.command(cmd)
+            if self.s.level != "high":
+                raise SQLError("readonly", "")
+            if not self.cmdshell:
+                raise SQLError("off", "")
+            return Result(["output"], [(l or None,) for l in windows(self, cmd).split("\n")] + [(None,)])
+        if name in ("xp_dirtree", "xp_fileexist", "xp_subdirs"):
+            if strs and strs[0].startswith("\\\\"):
+                self.sess.log("mssql_unc_path", kind="attack", path=strs[0], procedure=name)       # NTLM relay / hash theft
+                return Result(["subdirectory", "depth"], [])
+            return Result(["subdirectory", "depth"], [(x, 1) for x in ("Backup", "Program Files", "Program Files (x86)", "Users", "Windows")])
+        if name in ("sp_oacreate", "sp_oamethod", "xp_regread", "xp_regwrite", "sp_add_job", "sp_add_jobstep", "sp_start_job", "sp_addlogin", "sp_addsrvrolemember", "sp_addextendedproc"):
+            self.sess.log("mssql_dangerous_procedure", kind="attack", procedure=name, args=args[:4000])
+            return Result()
+        if name == "sp_databases":
+            return Result(["DATABASE_NAME", "DATABASE_SIZE", "REMARKS"], [(n, 16384, None) for n in self.db.names])
+        if name == "sp_tables":
+            return Result(["TABLE_QUALIFIER", "TABLE_OWNER", "TABLE_NAME", "TABLE_TYPE", "REMARKS"], [(self.db.current, "dbo", t, "TABLE", None) for t in self.db.tables(self.db.current)])
+        if name == "sp_helpdb":
+            return Result(["name", "db_size", "owner", "dbid"], [(n, "     16.00 MB", "sa", i) for i, n in enumerate(self.db.names, 1)])
+        if name == "sp_executesql" and strs:
+            return self.statement(strs[0])
+        if name == "xp_msver":
+            return Result(["Index", "Name", "Internal_Value", "Character_Value"], [(1, "ProductName", None, "Microsoft SQL Server"), (2, "ProductVersion", 983040, "15.0.4198.2"), (4, "Platform", None, "NT x64")])
+        raise SQLError("proc", name)
+
+
+def windows(c, cmd):
+    """Answers for the commands that follow an xp_cmdshell foothold. Nothing is executed."""
+    host, ip = c.server, c.s.config["deception"]["system_info"]["ip"]
+    low = cmd.lower().strip()
+    if re.search(r"certutil|bitsadmin|powershell|pwsh|mshta|regsvr32|rundll32|curl|wget|ftp ", low):
+        c.sess.log("windows_payload_command", kind="attack", command=cmd[:8000])
+        enc = re.search(r"-e\w*\s+([A-Za-z0-9+/=]{16,})", cmd)         # powershell -enc: UTF-16 in base64
+        if enc:
+            try:
+                cmd = base64.b64decode(enc[1] + "=" * (-len(enc[1]) % 4)).decode("utf-16-le", "replace")
+                c.sess.log("powershell_decoded", kind="attack", script=cmd[:8000])
+            except ValueError:
+                pass
+        for u in list(dict.fromkeys(URL.findall(cmd)))[:5]:
+            c.sess.hub.fetcher.submit(c.sess, u, "windows")
+        if "certutil" in low:
+            return "****  Online  ****\nCertUtil: -URLCache command completed successfully."
+        return ""
+    out = []
+    for part in re.split(r"\s*&&?\s*", cmd)[:20]:
+        w = (part.lower().replace(".exe", "").split() or [""])
+        if w[0] == "cmd" and len(w) > 2:
+            part = part.split(None, 2)[2].strip('"')
+            w = part.lower().split() or [""]
+        k = w[0]
+        if k == "whoami":
+            t = "nt service\\mssqlserver" if len(w) == 1 else "\nPRIVILEGES INFORMATION\n----------------------\n\nPrivilege Name                Description                               State\n============================= ========================================= ========\nSeAssignPrimaryTokenPrivilege Replace a process level token             Disabled\nSeImpersonatePrivilege        Impersonate a client after authentication Enabled\nSeCreateGlobalPrivilege       Create global objects                     Enabled"
+        elif k == "hostname":
+            t = host
+        elif k == "ver":
+            t = "\nMicrosoft Windows [Version 10.0.17763.4377]"
+        elif k == "ipconfig":
+            t = f"\nWindows IP Configuration\n\n\nEthernet adapter Ethernet0:\n\n   Connection-specific DNS Suffix  . : corp.local\n   IPv4 Address. . . . . . . . . . . : {ip}\n   Subnet Mask . . . . . . . . . . . : 255.255.255.0\n   Default Gateway . . . . . . . . . : {ip.rsplit('.', 1)[0]}.1"
+        elif k == "systeminfo":
+            t = f"\nHost Name:                 {host}\nOS Name:                   Microsoft Windows Server 2019 Standard\nOS Version:                10.0.17763 N/A Build 17763\nSystem Type:               x64-based PC\nDomain:                    corp.local\nHotfix(s):                 3 Hotfix(s) Installed."
+        elif k in ("net", "net1"):
+            c.sess.log("windows_account_command", kind="attack", command=part) if "/add" in w else None
+            t = "The command completed successfully.\n" if "/add" in w else f"\nUser accounts for \\\\{host}\n\n-------------------------------------------------------------------------------\nAdministrator            DefaultAccount           Guest\nsqlsvc                   WDAGUtilityAccount\nThe command completed successfully.\n" if "user" in w or "users" in w else "The command completed successfully.\n"
+        elif k == "tasklist":
+            r = random.Random(1)
+            t = "\nImage Name                     PID Session Name        Session#    Mem Usage\n========================= ======== ================ =========== ============\n" + "\n".join(f"{n:<25} {r.randint(300, 9000):>8} Services                   0 {r.randint(4, 900):>6},{r.randint(100, 999)} K" for n in ("lsass.exe", "svchost.exe", "sqlservr.exe", "MsMpEng.exe", "spoolsv.exe"))
+        elif k == "dir":
+            t = " Volume in drive C has no label.\n Volume Serial Number is 5C3E-91A4\n\n Directory of C:\\Windows\\system32\n\n04/08/2022  09:11 AM    <DIR>          .\n04/08/2022  09:11 AM    <DIR>          ..\n               0 File(s)              0 bytes\n               2 Dir(s)  61,204,221,952 bytes free"
+        elif k == "echo":
+            t = part[5:]
+            if ">" in t:
+                c.sess.log("windows_file_write", kind="attack", command=part[:8000])
+                t = ""
+        elif k in ("type", "more"):
+            t = "The system cannot find the file specified."
+        elif k in ("cd", "set", "reg", "sc", "schtasks", "wmic", "netsh", "attrib", "icacls", "del", "copy", "move", "mkdir", "taskkill", "start", ""):
+            t = "C:\\Windows\\system32" if k == "cd" else "The operation completed successfully." if k == "reg" else ""
         else:
-            return (
-                ["result"],
-                [["Command executed successfully."]]
-            )
-        
+            t = f"'{k}' is not recognized as an internal or external command,\noperable program or batch file."
+        out.append(t)
+    return "\n".join(out)
