@@ -699,7 +699,8 @@ class Shell:
     def _need_write(self, p):
         if self.user != "root" and not p.startswith((self.home + "/", "/tmp/", "/var/tmp/", "/dev/")) and p not in ("/tmp", "/var/tmp"):
             n = self.fs.exists(p)
-            if not (n and n.owner == self.user):
+            d = None if n else self.fs.exists(posixpath.dirname(p))              # a new file needs a folder this user may write to
+            if not (n and n.owner == self.user or d and (d.owner == self.user or d.mode & 0o002)):
                 raise FSError("Permission denied")
 
     def _need_read(self, p):

@@ -228,8 +228,10 @@ class BaseService:
         fs = self.fs(sess)
         user = re.sub(r"[^\w.@-]", "", user or "")[:32] or "root"
         if user not in fs.users:
-            fs.users[user] = 1000 + len(fs.users)
-            fs.mkdirs("/home/" + user, 0o750, user)
+            system = {"www-data": 33, "daemon": 1, "bin": 2, "mysql": 112}.get(user)
+            fs.users[user] = system or 1000 + len(fs.users)
+            if not system:
+                fs.mkdirs("/home/" + user, 0o750, user)
         return Shell(sess, fs, self.config, user, self.level, bait=self.bait)
 
     @staticmethod

@@ -183,7 +183,7 @@ function player(cast) {
 function line(e) {
   if (e.kind === "output") return ["out", e.data.text.replace(/\n$/, "") + (e.data.size > e.data.text.length ? "\n[" + size(e.data.size) + " in total]" : "")];
   const d = e.data, s = x => typeof x === "string" ? x : JSON.stringify(x);
-  if (e.kind === "command" || e.kind === "attack" && d.path) {
+  if (e.kind === "command" || e.kind === "attack" && d.method) {
     let t = d.query || (d.method ? d.method + " " + d.target : e.command);
     if (e.command.startsWith("smb_") && d.query) t = e.command.slice(4).replace(/_/g, " ") + " " + t;
     const more = [d.tool, d.model, d.tools && d.tools.length ? "tools: " + d.tools.join(", ") : "", d.result, d.service && "service " + d.service].filter(Boolean).map(s).join("; ");

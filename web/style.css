@@ -90,3 +90,4 @@ background:radial-gradient(80% 60% at 100% 0,rgba(191,30,46,.45),rgba(191,30,46,
 .port .name,td a.m{color:var(--ink)}.port .name:hover,td a.m:hover{color:var(--red)}
 .top button.sm{padding:7px 14px;font-size:14px}
 @media(min-width:901px){.shell{background:linear-gradient(90deg,var(--ink) 232px,transparent 232px)}}
+.term+section{margin-top:26px}

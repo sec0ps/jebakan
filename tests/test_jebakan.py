@@ -311,6 +311,12 @@ class NewServices(unittest.TestCase):
         out = get()[2]
         self.assertIn(b"uid=2000(shell)", out)
         self.assertIn(b"done", out)
+        send(b"OKAY", 1, 1)
+        self.assertEqual(get()[0], b"CLSE")
+        send(b"OPEN", 3, 0, b"exec:cd /data/local/tmp; echo x > .a; cat .a; echo y > /system/b\0")
+        while not (r := get())[2]:
+            pass
+        self.assertTrue(r[2].startswith(b"x\n") and b"Permission denied" in r[2], r[2])
         send(b"OPEN", 2, 0, b"sync:\0")
         while (r := get())[0] != b"OKAY":
             pass
