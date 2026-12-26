@@ -10,7 +10,7 @@
 - **Known Exploit Decoys** - The HTTP service answers exploits for routers, cameras, NAS (network attached storage) devices, Apache 2.4.49, PHPUnit, ThinkPHP, PHP-CGI, Confluence, Struts and Spring Boot Actuator
 - **Windows File Server** - SMB poses as an unpatched Windows Server 2008 R2. It records logins, keeps every file dropped on a share, accepts PsExec style service installs and collects the payloads that EternalBlue worms upload
 - **AI Endpoints** - Ollama and MCP record the prompts, tool definitions and commands sent by people looking for free computing power or a way in. Replies are canned and no model runs
-- **Session Replay** - SSH, Telnet and VNC terminal sessions are recorded and played back in the console. Recordings also open in asciinema
+- **Session Replay** - Interactive SSH, Telnet, VNC and ADB terminal sessions are recorded and played back in the console. Recordings also open in asciinema
 - **Planted Credentials** - Fake database, administrator and API (application programming interface) credentials are unique to each honeypot. An alert is raised when one is used
 - **Payload Capture** - Uploaded and dropped files are stored by SHA-256 and never executed. Files the attacker tries to download are fetched for analysis
 - **Web Console** - Start, stop and configure each service, change the fake host, review sessions and manage alerts
